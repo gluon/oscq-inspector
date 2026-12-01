@@ -1,0 +1,47 @@
+name: mini1 smoke
+
+# Runs only when started by hand, on the self-hosted Mac mini.
+# It proves the runner's environment, not the application:
+# the job runs in a logged-in graphical session, the toolchain is on the PATH,
+# and a universal binary (arm64 and x86_64) builds there.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: environment of the self-hosted runner
+    runs-on: [self-hosted, macOS, gui]
+    timeout-minutes: 10
+    steps:
+      - name: Session and system
+        run: |
+          echo "user: $(whoami)"
+          echo "host: $(hostname)"
+          echo "session: $(launchctl managername)"
+          echo "arch: $(uname -m)"
+          sw_vers
+          echo "PATH=$PATH"
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          cmake --version | head -1
+          clang --version | head -1
+
+      - name: Universal binary
+        run: |
+          dir="$RUNNER_TEMP/universal"
+          mkdir -p "$dir"
+          printf 'int main(void) { return 0; }\n' > "$dir/t.c"
+          clang -arch arm64 -arch x86_64 "$dir/t.c" -o "$dir/t"
+          lipo -info "$dir/t"
+          "$dir/t" && echo "arm64 slice runs"
+          if arch -x86_64 "$dir/t"; then
+            echo "x86_64 slice runs under Rosetta"
+          else
+            echo "x86_64 slice does not run: Rosetta is not installed on this runner"
+          fi
