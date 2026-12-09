@@ -5529,6 +5529,16 @@ mod tests {
         dir
     }
 
+    /// Removes a test's scratch folder once nothing of the app can write into it any more. The
+    /// window saves its config in a blocking task on the harness's runtime, which a test waiting
+    /// for a file job does not wait for: the folder removed while a save is still writing there
+    /// fails with ENOTEMPTY. The harness is dropped first, and its runtime returns from its drop
+    /// once each of those tasks has finished, or was cancelled before it started.
+    fn remove_scratch(h: Harness, dir: &std::path::Path) {
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A dialog that answers `path`, and the asks it was given.
     fn answering(path: PathBuf) -> (Picker, Arc<std::sync::Mutex<Vec<Ask>>>) {
         let asked: Arc<std::sync::Mutex<Vec<Ask>>> = Arc::default();
@@ -5649,7 +5659,7 @@ mod tests {
         assert_eq!(replaced.manual_entries.len(), 2);
         let note = h.app.view.note.clone().unwrap();
         assert!(note.contains("kept in"), "{note}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a file that is not a project opens nothing, and says why.
@@ -5678,7 +5688,7 @@ mod tests {
             !dir.join("config").join("exports").exists(),
             "nothing replaced, nothing kept"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a server list imports as manual entries, those not listed yet, as many as the
@@ -5728,7 +5738,7 @@ mod tests {
                 .iter()
                 .any(|e| e.server.origin == Origin::Manual && e.key() == "a.local:1")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a preset bank replaces every slot, the empty ones included, and the mark of the
@@ -5757,7 +5767,7 @@ mod tests {
             project::parse_presets(&std::fs::read(&out).unwrap()).unwrap(),
             bank
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a cancelled dialog changes nothing; a second item while a dialog is open
@@ -5873,7 +5883,7 @@ mod tests {
                 .unwrap()
                 .contains(project::SERVERS_FORMAT)
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.8: nodes pinned from the tree are listed in their own panel, whatever the tree
