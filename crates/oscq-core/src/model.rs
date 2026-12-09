@@ -1,5 +1,7 @@
 //! Typed address space model.
 
+use std::cmp::Ordering;
+
 use serde_json::{Map, Value};
 
 use crate::path::OscPath;
@@ -251,14 +253,14 @@ impl Node {
 
     /// Puts `node` at `full_path`, under its parent and in the order of names, this node
     /// standing for `/`, and returns the node it replaced there, if there was one. `Err` gives
-    /// `node` back when its parent is not in this tree, and for `/`. A parent that was a method
-    /// only becomes a container.
-    pub fn insert(&mut self, full_path: &str, node: Node) -> Result<Option<Node>, Node> {
+    /// `node` back, boxed, when its parent is not in this tree, and for `/`. A parent that was
+    /// a method only becomes a container.
+    pub fn insert(&mut self, full_path: &str, node: Node) -> Result<Option<Node>, Box<Node>> {
         let Some((parent, name)) = split_last(full_path) else {
-            return Err(node);
+            return Err(Box::new(node));
         };
         let Some(parent) = self.at_mut(parent) else {
-            return Err(node);
+            return Err(Box::new(node));
         };
         let children = parent.contents.get_or_insert_with(Vec::new);
         match search(children, name) {
@@ -315,10 +317,10 @@ impl Node {
         };
         // `at` counts the node itself when it lies before.
         let target = if at > i { at - 1 } else { at };
-        if target < i {
-            children[target..=i].rotate_right(1);
-        } else if target > i {
-            children[i..=target].rotate_left(1);
+        match target.cmp(&i) {
+            Ordering::Less => children[target..=i].rotate_right(1),
+            Ordering::Greater => children[i..=target].rotate_left(1),
+            Ordering::Equal => {}
         }
         let (name, node) = &mut children[target];
         to.clone_into(name);
