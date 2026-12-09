@@ -20,12 +20,19 @@ const TREE: &str = r#"{"FULL_PATH":"/","CONTENTS":{
 const SUBTREE_A: &str = r#"{"FULL_PATH":"/a","CONTENTS":{
     "x":{"FULL_PATH":"/a/x","TYPE":"f","ACCESS":3,"VALUE":[0.1]}}}"#;
 
+const ADDED_Z: &str = r#"{"FULL_PATH":"/a/z","TYPE":"f","ACCESS":3,"VALUE":[0.3]}"#;
+
 fn routes(host_info: String) -> Vec<(&'static str, Reply)> {
     vec![
         ("/", Reply::json(TREE)),
         ("/a", Reply::json(SUBTREE_A)),
+        ("/a/z", Reply::json(ADDED_Z)),
         ("/?HOST_INFO", Reply::json(host_info)),
     ]
+}
+
+fn text(command: &str, data: serde_json::Value) -> Push {
+    Push::Text(json!({"COMMAND": command, "DATA": data}).to_string())
 }
 
 /// HTTP and WebSocket on one port, `WS_IP` and `WS_PORT` not given: the default address.
@@ -277,7 +284,7 @@ async fn advertised_websocket_refusing_is_retried_until_it_accepts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn structure_commands_reload_and_move_listens() {
+async fn structure_commands_move_listens_and_read_only_what_is_new() {
     let server = same_port_server().await;
     let h = harness();
     let (id, _) = connect(&h, &server).await;
@@ -286,18 +293,16 @@ async fn structure_commands_reload_and_move_listens() {
         .ws
         .wait("listen", |w| w.listens() == set(&["/a/x"]))
         .await;
-    let text =
-        |c: &str, d: serde_json::Value| Push::Text(json!({"COMMAND": c, "DATA": d}).to_string());
     let reloaded = |path: &'static str| move |e: &Event| matches!(e, Event::SubtreeLoaded { path: p, .. } if p == path);
 
     // A structure change reloads the subtree at the path, not a value.
     server.ws.push(text("PATH_CHANGED", json!("/a")));
     h.until(reloaded("/a")).await;
 
-    // An addition reloads the parent.
+    // An addition reads the node added, not its parent.
     server.ws.push(text("PATH_ADDED", json!("/a/z")));
     let is_added = |e: &Event| matches!(e, Event::PathAdded { path, .. } if path == "/a/z");
-    let seen = h.until(reloaded("/a")).await;
+    let seen = h.until(reloaded("/a/z")).await;
     if !seen.iter().any(is_added) {
         h.until(is_added).await;
     }
@@ -325,6 +330,199 @@ async fn structure_commands_reload_and_move_listens() {
     h.until(|e| is_state(e, open)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(server.ws.listens().is_empty(), "{:?}", server.ws.listens());
+
+    // The parent was read for its own PATH_CHANGED only: neither the addition, nor the rename,
+    // nor the removal read it. The root is read again at each reconnection.
+    let requests = server.ws.requests();
+    assert_eq!(server.ws.requests_of("/a"), 1, "{requests:?}");
+    assert_eq!(server.ws.requests_of("/a/z"), 1, "{requests:?}");
+    let other: Vec<String> = server
+        .ws
+        .requests()
+        .into_iter()
+        .filter(|r| !["/", "/?HOST_INFO", "/a", "/a/z"].contains(&r.as_str()))
+        .collect();
+    assert!(other.is_empty(), "{other:?}");
+}
+
+/// A track inserted at the head of 2 240, announced as the REAPER server of PRISM announces it:
+/// from the last track to the second, each renamed to the next number, 2 239 renames in one
+/// burst. Not one read: reading the parent for each was 2 239 reads of the whole of `/tracks`,
+/// which held that server's single HTTP thread for minutes (OSCQuery Inspector 0.7.0).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_renames_in_cascade_reads_nothing() {
+    const TRACKS: usize = 2240;
+    let server = same_port_server().await;
+    let h = harness();
+    let _ = connect(&h, &server).await;
+    let before = server.ws.requests();
+    let renames: Vec<String> = (2..=TRACKS)
+        .rev()
+        .map(|k| {
+            json!({"COMMAND": "PATH_RENAMED", "DATA": {
+                "OLD": format!("/tracks/{k}"),
+                "NEW": format!("/tracks/{}", k + 1),
+            }})
+            .to_string()
+        })
+        .collect();
+    server.ws.push(Push::Texts(renames));
+    let mut renamed = 0;
+    h.until(|e| {
+        renamed += usize::from(matches!(e, Event::PathRenamed { .. }));
+        renamed == TRACKS - 1
+    })
+    .await;
+    // A read a rename asked for would have gone out by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.ws.requests(), before, "no read");
+}
+
+/// A read that a rename crosses while in flight. Asked again meanwhile, it is not started a
+/// second time beside it. Its answer, which may predate or follow the rename, is dropped, and
+/// the path is read once more when no command has touched it for a second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_crossed_by_a_rename_is_not_started_again_and_is_read_once_after_it() {
+    let host_info = r#"{"NAME":"syn","EXTENSIONS":{"LISTEN":true,"VALUE":true}}"#.to_owned();
+    let slow = |body: &str| Reply::After(Duration::from_millis(800), Box::new(Reply::json(body)));
+    let server = SyntheticServer::start_ws(
+        "127.0.0.1:0",
+        vec![
+            ("/", Reply::json(TREE)),
+            ("/a", slow(SUBTREE_A)),
+            ("/?HOST_INFO", Reply::json(host_info)),
+        ],
+    )
+    .await
+    .unwrap();
+    let h = harness();
+    let (id, _) = connect(&h, &server).await;
+    let refresh = || {
+        h.commands
+            .send(Command::RefreshTree {
+                server_id: id,
+                from_path: "/a".into(),
+            })
+            .unwrap();
+    };
+    refresh();
+    server
+        .ws
+        .wait("the read out", |w| w.requests_of("/a") == 1)
+        .await;
+    refresh();
+    let crossed_at = std::time::Instant::now();
+    server
+        .ws
+        .push(text("PATH_RENAMED", json!({"OLD": "/a/x", "NEW": "/a/w"})));
+    h.until(|e| matches!(e, Event::SubtreeLoaded { path, .. } if path == "/a"))
+        .await;
+    let waited = crossed_at.elapsed();
+    // One second of quiet after the rename, then a read of 0.8 s.
+    assert!(
+        waited >= Duration::from_millis(1800),
+        "the crossed answer was not dropped: {waited:?}"
+    );
+    assert_eq!(server.ws.most_in_flight("/a"), 1, "two reads of /a at once");
+    let after = h.quiet(Duration::from_millis(1700)).await;
+    let loaded = |e: &Event| matches!(e, Event::SubtreeLoaded { .. });
+    assert!(!after.iter().any(loaded), "{after:?}");
+    assert_eq!(
+        server.ws.requests_of("/a"),
+        2,
+        "the read crossed and the one after it, the request joined adding none"
+    );
+}
+
+/// A read of the node a rename moves follows the node: what goes out after the quiet is the new
+/// path, and nothing is reported for the former one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_follows_the_node_a_rename_moves() {
+    let host_info = r#"{"NAME":"syn","EXTENSIONS":{"LISTEN":true,"VALUE":true}}"#.to_owned();
+    let x = r#"{"FULL_PATH":"/a/x","TYPE":"f","ACCESS":3,"VALUE":[0.1]}"#;
+    let w = r#"{"FULL_PATH":"/a/w","TYPE":"f","ACCESS":3,"VALUE":[0.1]}"#;
+    let server = SyntheticServer::start_ws(
+        "127.0.0.1:0",
+        vec![
+            ("/", Reply::json(TREE)),
+            (
+                "/a/x",
+                Reply::After(Duration::from_millis(300), Box::new(Reply::json(x))),
+            ),
+            ("/a/w", Reply::json(w)),
+            ("/?HOST_INFO", Reply::json(host_info)),
+        ],
+    )
+    .await
+    .unwrap();
+    let h = harness();
+    let (id, _) = connect(&h, &server).await;
+    h.commands
+        .send(Command::RefreshTree {
+            server_id: id,
+            from_path: "/a/x".into(),
+        })
+        .unwrap();
+    server
+        .ws
+        .wait("the read out", |w| w.requests_of("/a/x") == 1)
+        .await;
+    server
+        .ws
+        .push(text("PATH_RENAMED", json!({"OLD": "/a/x", "NEW": "/a/w"})));
+    let seen = h
+        .until(|e| matches!(e, Event::SubtreeLoaded { path, .. } if path == "/a/w"))
+        .await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::SubtreeLoaded { path, .. } if path == "/a/x")),
+        "{seen:?}"
+    );
+    assert_eq!(
+        (server.ws.requests_of("/a/x"), server.ws.requests_of("/a/w")),
+        (1, 1)
+    );
+}
+
+/// A read of a node the server removes while it is in flight: there is nothing left to read,
+/// so nothing goes out after the quiet, and no error says the path was not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_a_node_removed_meanwhile_is_not_made_again() {
+    let host_info = r#"{"NAME":"syn","EXTENSIONS":{"LISTEN":true,"VALUE":true}}"#.to_owned();
+    let x = r#"{"FULL_PATH":"/a/x","TYPE":"f","ACCESS":3,"VALUE":[0.1]}"#;
+    let server = SyntheticServer::start_ws(
+        "127.0.0.1:0",
+        vec![
+            ("/", Reply::json(TREE)),
+            (
+                "/a/x",
+                Reply::After(Duration::from_millis(300), Box::new(Reply::json(x))),
+            ),
+            ("/?HOST_INFO", Reply::json(host_info)),
+        ],
+    )
+    .await
+    .unwrap();
+    let h = harness();
+    let (id, _) = connect(&h, &server).await;
+    h.commands
+        .send(Command::RefreshTree {
+            server_id: id,
+            from_path: "/a/x".into(),
+        })
+        .unwrap();
+    server
+        .ws
+        .wait("the read out", |w| w.requests_of("/a/x") == 1)
+        .await;
+    server.ws.push(text("PATH_REMOVED", json!("/a/x")));
+    // The answer, then the second of quiet, then room for a read that should not be.
+    let after = h.quiet(Duration::from_millis(1800)).await;
+    let reported = |e: &Event| matches!(e, Event::SubtreeLoaded { .. } | Event::Error { .. });
+    assert!(!after.iter().any(reported), "{after:?}");
+    let requests = server.ws.requests();
+    assert_eq!(server.ws.requests_of("/a/x"), 1, "{requests:?}");
 }
 
 /// No panic path from network input: bad frames are dropped and the session carries on.

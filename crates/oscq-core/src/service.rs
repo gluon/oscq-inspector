@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
-use crate::client::{AttributeReply, OscQueryClient};
+use crate::client::{AttributeReply, ClientError, Document, OscQueryClient};
 use crate::document::{Diagnostic, ParseReport};
 use crate::host_info::{HostInfo, OscDestination, SendBlocked};
 use crate::osc::{OscUdpSender, coerce_args, encode_message};
@@ -229,17 +229,20 @@ pub enum Event {
         path: String,
         value: AttributeReply,
     },
-    /// The server announced a new node; the parent's subtree is being reloaded.
+    /// The server announced a new node. That node alone is being read, its parent's other
+    /// children having not changed; it arrives as a [`Event::SubtreeLoaded`] at its own path.
     PathAdded {
         server_id: ServerId,
         path: String,
     },
-    /// The server announced a removed node; the parent's subtree is being reloaded.
+    /// The server announced a removed node. Listens at and below it are dropped, and nothing is
+    /// read: the node leaves the local tree where it is.
     PathRemoved {
         server_id: ServerId,
         path: String,
     },
-    /// The server renamed a node; listens have moved, the parents are being reloaded.
+    /// The server renamed a node. Listens have moved, and nothing is read: the local tree moves
+    /// the node where it is, with [`crate::Node::rename`].
     PathRenamed {
         server_id: ServerId,
         old: String,
@@ -291,7 +294,46 @@ struct Conn {
     /// This end of the open WebSocket, `None` while there is none: the address the server lists
     /// this application under in `?PEERS`.
     ws_local: Option<SocketAddr>,
+    /// The subtree reads in flight, one per path at most: a read asked while one of the same
+    /// path is in flight joins it, and never starts beside it or in its place.
+    reads: Vec<Read>,
+    /// The number of the last read started on this connection.
+    last_read: u64,
 }
+
+/// A subtree read in flight on a connection.
+struct Read {
+    id: u64,
+    /// The path read. A rename of it, or of a path above it, carries it along: the node being
+    /// read is followed, not its former name.
+    path: String,
+    /// Asked again while in flight: once its answer is in, the path is read once more.
+    again: bool,
+    /// When a structure command last touched this path while it was being read. The answer may
+    /// predate or follow each such command, and replaying them cannot tell which, since a
+    /// cascade of renames hands each name on to another node: the answer is dropped, and the
+    /// path read again once no command has touched it for [`STRUCTURE_QUIET`].
+    crossed: Option<Instant>,
+    /// The server removed the node read, or one above it, and has put nothing at its path
+    /// since: once quiet, it is not read again, there being nothing there to read.
+    removed: bool,
+}
+
+/// What becomes of a read whose answer has arrived.
+enum ReadEnd {
+    /// The connection was closed or replaced: nothing is reported.
+    Gone,
+    /// The answer stands for this path: report it, and the read is over.
+    Done(String),
+    /// The answer stands for this path, which was asked again meanwhile: report it, read again.
+    Again(String),
+    /// A structure command crossed the read: drop the answer, read again once quiet.
+    Crossed,
+}
+
+/// How long a crossed read waits after the last structure command that touched its path before
+/// it goes out again: a burst of renames is answered by one read after it, not one per rename.
+const STRUCTURE_QUIET: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Shared {
@@ -538,6 +580,126 @@ impl Shared {
             }
         }
     }
+
+    /// Starts a read of `path` on a connection: its client, its generation and the read's
+    /// number. When a read of that path is in flight, has it read once more after its answer
+    /// and returns `None`: never two reads of a path at once, never a read in flight started
+    /// again.
+    fn begin_read(&self, id: ServerId, path: &str) -> Option<(OscQueryClient, u64, u64)> {
+        let mut conns = self.conns.lock().ok()?;
+        let c = conns.get_mut(&id)?;
+        if let Some(r) = c.reads.iter_mut().find(|r| r.path == path) {
+            r.again = true;
+            r.removed = false;
+            return None;
+        }
+        c.last_read += 1;
+        let read = c.last_read;
+        c.reads.push(Read {
+            id: read,
+            path: path.to_owned(),
+            again: false,
+            crossed: None,
+            removed: false,
+        });
+        Some((c.client.clone(), c.generation, read))
+    }
+
+    /// What becomes of a read whose answer has arrived. A read that is over leaves the list;
+    /// one to be made again stays in it, so that what is asked meanwhile still joins it.
+    fn end_read(&self, id: ServerId, generation: u64, read: u64) -> ReadEnd {
+        let Ok(mut conns) = self.conns.lock() else {
+            return ReadEnd::Gone;
+        };
+        let Some(c) = conns.get_mut(&id).filter(|c| c.generation == generation) else {
+            return ReadEnd::Gone;
+        };
+        let Some(i) = c.reads.iter().position(|r| r.id == read) else {
+            return ReadEnd::Gone;
+        };
+        let r = &mut c.reads[i];
+        if r.crossed.is_some() {
+            return ReadEnd::Crossed;
+        }
+        if std::mem::take(&mut r.again) {
+            return ReadEnd::Again(r.path.clone());
+        }
+        ReadEnd::Done(c.reads.remove(i).path)
+    }
+
+    /// Readies a crossed read to go out again: `Err` with the moment to wait for, while a
+    /// structure command touched its path less than [`STRUCTURE_QUIET`] before `now`; `Ok` with
+    /// the path to read, renamed as the server renamed it, once quiet. `None` when the
+    /// connection is gone, or when the server removed the node read: the read is then over.
+    fn rearm_read(
+        &self,
+        id: ServerId,
+        generation: u64,
+        read: u64,
+        now: Instant,
+    ) -> Option<Result<String, Instant>> {
+        let mut conns = self.conns.lock().ok()?;
+        let c = conns.get_mut(&id).filter(|c| c.generation == generation)?;
+        let r = c.reads.iter_mut().find(|r| r.id == read)?;
+        if let Some(at) = r.crossed {
+            let quiet = at + STRUCTURE_QUIET;
+            if now < quiet {
+                return Some(Err(quiet));
+            }
+        }
+        if r.removed {
+            c.reads.retain(|r| r.id != read);
+            return None;
+        }
+        r.crossed = None;
+        r.again = false;
+        Some(Ok(r.path.clone()))
+    }
+
+    /// Marks the reads in flight that a structure command touches, at, above or below their
+    /// path: their answers may predate or follow it. A read of a path that a rename moves, or
+    /// of a path below it, follows the rename. A removal at or above a read's path leaves it
+    /// nothing to read, until an addition or a rename puts a node there again.
+    fn cross_reads(&self, id: ServerId, command: &ServerCommand) {
+        let Ok(mut conns) = self.conns.lock() else {
+            return;
+        };
+        let Some(c) = conns.get_mut(&id) else {
+            return;
+        };
+        let now = Instant::now();
+        let near = |a: &str, b: &str| ws::is_within(a, b) || ws::is_within(b, a);
+        for r in &mut c.reads {
+            let crossed = match command {
+                ServerCommand::PathChanged(_) => false,
+                ServerCommand::PathAdded(p) => {
+                    if ws::is_within(&r.path, p) {
+                        r.removed = false;
+                    }
+                    near(p, &r.path)
+                }
+                ServerCommand::PathRemoved(p) => {
+                    if ws::is_within(&r.path, p) {
+                        r.removed = true;
+                    }
+                    near(p, &r.path)
+                }
+                ServerCommand::PathRenamed { old, new } => {
+                    let crossed = near(old, &r.path) || near(new, &r.path);
+                    match ws::renamed(&r.path, old, new) {
+                        Some(p) => r.path = p,
+                        // Another node is moved to this path, or above it.
+                        None if ws::is_within(&r.path, new) => r.removed = false,
+                        None => {}
+                    }
+                    crossed
+                }
+            };
+            if crossed {
+                r.crossed = Some(now);
+            }
+        }
+    }
 }
 
 /// Starts the service on `runtime`. Returns the command sender. The service stops on
@@ -625,6 +787,8 @@ async fn run(rx: flume::Receiver<Command>, shared: Shared) {
                             listens: HashSet::new(),
                             ws_wake: None,
                             ws_local: None,
+                            reads: Vec::new(),
+                            last_read: 0,
                         },
                     );
                 }
@@ -771,12 +935,45 @@ async fn connect(shared: Shared, id: ServerId, generation: u64) {
     }
 }
 
+/// Reads the subtree at `path`, unless a read of it is in flight, which this request then joins
+/// (see [`Shared::begin_read`]). An answer that a structure command crossed is dropped, and the
+/// path, as renamed since, read again once quiet.
 async fn refresh_tree(shared: Shared, id: ServerId, path: String) {
-    let Some((client, generation)) = shared.client(id, None) else {
+    let Some((client, generation, read)) = shared.begin_read(id, &path) else {
         return;
     };
-    match client.fetch_tree(&path).await {
-        Ok(doc) if shared.client(id, Some(generation)).is_some() => {
+    let mut path = path;
+    loop {
+        tracing::debug!(target: "oscq_core::read", server = ?id, %path, "subtree read");
+        let result = client.fetch_tree(&path).await;
+        match shared.end_read(id, generation, read) {
+            ReadEnd::Gone => return,
+            ReadEnd::Done(at) => {
+                report_read(&shared, id, at, result);
+                return;
+            }
+            ReadEnd::Again(at) => {
+                report_read(&shared, id, at.clone(), result);
+                path = at;
+            }
+            ReadEnd::Crossed => loop {
+                match shared.rearm_read(id, generation, read, Instant::now()) {
+                    None => return,
+                    Some(Err(quiet)) => tokio::time::sleep_until(quiet.into()).await,
+                    Some(Ok(p)) => {
+                        path = p;
+                        break;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Reports a subtree read: the document read at `path`, or why it could not be read.
+fn report_read(shared: &Shared, id: ServerId, path: String, result: Result<Document, ClientError>) {
+    match result {
+        Ok(doc) => {
             shared.emit(Event::SubtreeLoaded {
                 server_id: id,
                 path: path.clone(),
@@ -785,7 +982,6 @@ async fn refresh_tree(shared: Shared, id: ServerId, path: String) {
             });
             shared.succeeded(id, Operation::LoadTree, Some(path));
         }
-        Ok(_) => {}
         Err(e) => shared.error(id, Operation::LoadTree, Some(path), e.to_string()),
     }
 }
@@ -1155,7 +1351,9 @@ fn heard_from(shared: &Shared, id: ServerId, heard: &mut bool) {
     }
 }
 
-/// A structure command: reload what it names, and keep listens where the server keeps them.
+/// A structure command: the reads in flight that it touches are crossed, listens are kept where
+/// the server keeps them, and only what is new to this client is read. A removal and a rename
+/// read nothing: the local tree applies them where it is.
 fn on_text(
     shared: &Shared,
     id: ServerId,
@@ -1171,13 +1369,16 @@ fn on_text(
         }
     };
     heard_from(shared, id, heard);
-    let reload = |path: String| {
+    shared.cross_reads(id, &command);
+    let read = |path: String| {
         tokio::spawn(refresh_tree(shared.clone(), id, path));
     };
     match command {
-        ServerCommand::PathChanged(path) => reload(path),
+        ServerCommand::PathChanged(path) => read(path),
         ServerCommand::PathAdded(path) => {
-            reload(ws::parent_path(&path));
+            // The node added, not its parent: the parent's other children have not changed,
+            // and on a server of thousands of them the parent weighs tens of megabytes.
+            read(path.clone());
             shared.emit(Event::PathAdded {
                 server_id: id,
                 path,
@@ -1187,14 +1388,16 @@ fn on_text(
             // The server forgets listens on removed methods.
             sent.retain(|p| !ws::is_within(p, &path));
             shared.edit_listens(id, |l| l.retain(|p| !ws::is_within(p, &path)));
-            reload(ws::parent_path(&path));
             shared.emit(Event::PathRemoved {
                 server_id: id,
                 path,
             });
         }
         ServerCommand::PathRenamed { old, new } => {
-            // Listens follow the rename on both sides (proposal, PATH_RENAMED).
+            // Listens follow the rename on both sides (proposal, PATH_RENAMED). Nothing is
+            // read: reading the parents again turned a track inserted at the head of a large
+            // project into thousands of reads of the whole parent, each holding up a server
+            // that answers HTTP on one thread, for every one of its clients.
             let rename = |set: &mut HashSet<String>| {
                 *set = set
                     .drain()
@@ -1203,11 +1406,6 @@ fn on_text(
             };
             rename(sent);
             shared.edit_listens(id, rename);
-            let (from, to) = (ws::parent_path(&old), ws::parent_path(&new));
-            if from != to {
-                reload(from);
-            }
-            reload(to);
             shared.emit(Event::PathRenamed {
                 server_id: id,
                 old,

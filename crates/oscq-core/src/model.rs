@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::path::OscPath;
 use crate::types::TypeSignature;
+use crate::ws::{is_within, renamed};
 
 /// The `ACCESS` bit mask: bit 0 readable, bit 1 writable. 0 means the node has no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +215,177 @@ impl Node {
         }
         n
     }
+
+    /// The node at `full_path`, this node standing for `/`. Each name of the path is looked up
+    /// in `CONTENTS` by binary search, which its order by name allows: a lookup costs the depth
+    /// of the path, not the size of the tree. `None` when a name on the way is missing.
+    pub fn at(&self, full_path: &str) -> Option<&Node> {
+        let mut node = self;
+        for name in names(full_path) {
+            let children = node.contents.as_ref()?;
+            let i = search(children, name).ok()?;
+            node = &children[i].1;
+        }
+        Some(node)
+    }
+
+    /// [`Node::at`], mutable.
+    pub fn at_mut(&mut self, full_path: &str) -> Option<&mut Node> {
+        let mut node = self;
+        for name in names(full_path) {
+            let children = node.contents.as_mut()?;
+            let i = search(children, name).ok()?;
+            node = &mut children[i].1;
+        }
+        Some(node)
+    }
+
+    /// Takes the node at `full_path` out of this tree, its subtree with it, this node standing
+    /// for `/`. `None` for `/` itself, and when no node is there.
+    pub fn remove(&mut self, full_path: &str) -> Option<Node> {
+        let (parent, name) = split_last(full_path)?;
+        let children = self.at_mut(parent)?.contents.as_mut()?;
+        let i = search(children, name).ok()?;
+        Some(children.remove(i).1)
+    }
+
+    /// Puts `node` at `full_path`, under its parent and in the order of names, this node
+    /// standing for `/`, and returns the node it replaced there, if there was one. `Err` gives
+    /// `node` back when its parent is not in this tree, and for `/`. A parent that was a method
+    /// only becomes a container.
+    pub fn insert(&mut self, full_path: &str, node: Node) -> Result<Option<Node>, Node> {
+        let Some((parent, name)) = split_last(full_path) else {
+            return Err(node);
+        };
+        let Some(parent) = self.at_mut(parent) else {
+            return Err(node);
+        };
+        let children = parent.contents.get_or_insert_with(Vec::new);
+        match search(children, name) {
+            Ok(i) => Ok(Some(std::mem::replace(&mut children[i].1, node))),
+            Err(i) => {
+                children.insert(i, (name.to_owned(), node));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Applies a server's `PATH_RENAMED` to this tree, this node standing for `/`: the node at
+    /// `old` moves to `new` with its subtree, every full path in it rewritten, and takes its
+    /// place among its new siblings in the order of names. Nothing is read: a rename moves a
+    /// node, it does not change what the node holds, so the tree that results is the one a
+    /// full read would give, provided this tree was the server's before the rename.
+    pub fn rename(&mut self, old: &str, new: &str) -> Renamed {
+        if old == new
+            || split_last(old).is_none()
+            || split_last(new).is_none()
+            || is_within(new, old)
+        {
+            return Renamed::Invalid;
+        }
+        if let Some(done) = self.rename_among_siblings(old, new) {
+            return done;
+        }
+        let Some(mut node) = self.remove(old) else {
+            return Renamed::UnknownOld;
+        };
+        rebase(&mut node, old, new);
+        match self.insert(new, node) {
+            Ok(None) => Renamed::Moved,
+            Ok(Some(_)) => Renamed::Replaced,
+            Err(_) => Renamed::UnknownParent,
+        }
+    }
+
+    /// [`Node::rename`] within one parent, to a name no sibling holds: every rename of a server
+    /// that numbers its children, a track inserted renaming each one after it. The node turns
+    /// around among the siblings between its two places, where taking it out and putting it
+    /// back would shift every sibling after it twice. `None` for any other case.
+    fn rename_among_siblings(&mut self, old: &str, new: &str) -> Option<Renamed> {
+        let (parent, from) = split_last(old)?;
+        let (new_parent, to) = split_last(new)?;
+        if parent != new_parent {
+            return None;
+        }
+        let children = self.at_mut(parent)?.contents.as_mut()?;
+        let i = search(children, from).ok()?;
+        // A name taken is the general case, which says the node there was replaced.
+        let Err(at) = search(children, to) else {
+            return None;
+        };
+        // `at` counts the node itself when it lies before.
+        let target = if at > i { at - 1 } else { at };
+        if target < i {
+            children[target..=i].rotate_right(1);
+        } else if target > i {
+            children[i..=target].rotate_left(1);
+        }
+        let (name, node) = &mut children[target];
+        to.clone_into(name);
+        rebase(node, old, new);
+        Some(Renamed::Moved)
+    }
+}
+
+/// What [`Node::rename`] did with a `PATH_RENAMED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renamed {
+    /// The node moved with its subtree, to a path this tree held nothing at.
+    Moved,
+    /// The node moved, and replaced a node this tree still held at the new path. A server
+    /// renames only to a free name, so this tree and the server's had parted before.
+    Replaced,
+    /// This tree has nothing at the old path: nothing moved.
+    UnknownOld,
+    /// The node left the old path, and the new path's parent is not in this tree: the node has
+    /// left this tree.
+    UnknownParent,
+    /// Nothing to apply: the root, a path renamed to itself, or a path moved into its own
+    /// subtree.
+    Invalid,
+}
+
+/// The names of a full path, `/` having none.
+fn names(full_path: &str) -> impl Iterator<Item = &str> {
+    full_path.split('/').filter(|n| !n.is_empty())
+}
+
+/// A full path's parent and last name, `None` for `/`.
+fn split_last(full_path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = full_path.trim_end_matches('/').rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((if parent.is_empty() { "/" } else { parent }, name))
+}
+
+/// The index of `name` among children in the order of names, or where it would go. Children
+/// out of that order, which no parsed document has, are still found, by a scan.
+fn search(children: &[(String, Node)], name: &str) -> Result<usize, usize> {
+    match children.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+        Ok(i) => Ok(i),
+        Err(i) => children.iter().position(|(n, _)| n == name).ok_or(i),
+    }
+}
+
+/// Rewrites the full paths of `node` and of its subtree, overloads included, from below `old`
+/// to below `new`. Without recursion: the depth of a tree costs no stack.
+fn rebase(node: &mut Node, old: &str, new: &str) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        move_path(n, old, new);
+        for o in n.overloads.iter_mut().flatten() {
+            move_path(o, old, new);
+        }
+        stack.extend(n.contents.iter_mut().flatten().map(|(_, c)| c));
+    }
+}
+
+fn move_path(n: &mut Node, old: &str, new: &str) {
+    if let Some(p) = renamed(&n.full_path, old, new) {
+        n.path = OscPath::parse(&p).ok();
+        n.full_path = p;
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +429,122 @@ mod tests {
         assert_eq!(parse_rgba_hex("FA6432FF"), None);
         assert_eq!(parse_rgba_hex("#FA6432"), None);
         assert_eq!(parse_rgba_hex("#\u{e9}\u{e9}\u{e9}\u{e9}"), None);
+    }
+
+    /// The tree a full read of `json` gives.
+    fn read(json: &str) -> Node {
+        crate::document::parse_document(json.as_bytes())
+            .unwrap()
+            .root
+    }
+
+    #[test]
+    fn a_rename_moves_the_node_and_its_subtree() {
+        let mut t = read(
+            r#"{"FULL_PATH":"/","CONTENTS":{
+                "a":{"FULL_PATH":"/a","CONTENTS":{
+                    "x":{"FULL_PATH":"/a/x","CONTENTS":{
+                        "v":{"FULL_PATH":"/a/x/v","TYPE":"f","VALUE":[0.5]}}},
+                    "y":{"FULL_PATH":"/a/y","TYPE":"i","VALUE":[1]}}},
+                "b":{"FULL_PATH":"/b","TYPE":"i","VALUE":[2]}}}"#,
+        );
+        assert_eq!(t.rename("/a/x", "/a/z"), Renamed::Moved);
+        let within = r#"{"FULL_PATH":"/","CONTENTS":{
+            "a":{"FULL_PATH":"/a","CONTENTS":{
+                "y":{"FULL_PATH":"/a/y","TYPE":"i","VALUE":[1]},
+                "z":{"FULL_PATH":"/a/z","CONTENTS":{
+                    "v":{"FULL_PATH":"/a/z/v","TYPE":"f","VALUE":[0.5]}}}}},
+            "b":{"FULL_PATH":"/b","TYPE":"i","VALUE":[2]}}}"#;
+        assert_eq!(t, read(within));
+        let v = t.at("/a/z/v").unwrap();
+        assert_eq!(v.path, OscPath::parse("/a/z/v").ok());
+        // To another parent.
+        assert_eq!(t.rename("/a/z", "/c"), Renamed::Moved);
+        let across = r#"{"FULL_PATH":"/","CONTENTS":{
+            "a":{"FULL_PATH":"/a","CONTENTS":{
+                "y":{"FULL_PATH":"/a/y","TYPE":"i","VALUE":[1]}}},
+            "b":{"FULL_PATH":"/b","TYPE":"i","VALUE":[2]},
+            "c":{"FULL_PATH":"/c","CONTENTS":{
+                "v":{"FULL_PATH":"/c/v","TYPE":"f","VALUE":[0.5]}}}}}"#;
+        assert_eq!(t, read(across));
+    }
+
+    /// `/tracks/1` to `/tracks/n` holding the tracks `ids` in that order. Each carries its
+    /// identity in a value two levels down, so that a track moved to the wrong place shows.
+    fn tracks(ids: &[usize]) -> String {
+        let tracks: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let n = i + 1;
+                let p = format!("/tracks/{n}");
+                format!(
+                    r#""{n}":{{"FULL_PATH":"{p}","CONTENTS":{{"id":{{"FULL_PATH":"{p}/id","TYPE":"i","VALUE":[{id}]}},"fx":{{"FULL_PATH":"{p}/fx","CONTENTS":{{"gain":{{"FULL_PATH":"{p}/fx/gain","TYPE":"f","VALUE":[{id}.5]}}}}}}}}}}"#
+                )
+            })
+            .collect();
+        let tracks = tracks.join(",");
+        format!(
+            r#"{{"FULL_PATH":"/","CONTENTS":{{"tracks":{{"FULL_PATH":"/tracks","CONTENTS":{{{tracks}}}}}}}}}"#
+        )
+    }
+
+    /// A track inserted at position 2 of 2 240 then removed, announced as a server that numbers
+    /// its tracks announces it, the REAPER server of PRISM among them: 2 239 renames each way,
+    /// in the order it sends them, each to a name free at that moment. The tree they leave is,
+    /// at each end, the one a full read gives.
+    #[test]
+    fn a_cascade_in_the_order_a_server_sends_it_ends_as_a_full_read() {
+        const N: usize = 2240;
+        let before: Vec<usize> = (1..=N).collect();
+        let mut t = read(&tracks(&before));
+        // Inserted at 2: from the last to the second, each to the next number; then the new one.
+        for k in (2..=N).rev() {
+            let (old, new) = (format!("/tracks/{k}"), format!("/tracks/{}", k + 1));
+            assert_eq!(t.rename(&old, &new), Renamed::Moved, "{old} to {new}");
+        }
+        let mut with = before.clone();
+        with.insert(1, N + 1000);
+        let full = read(&tracks(&with));
+        let added = full.at("/tracks/2").unwrap().clone();
+        assert_eq!(t.insert("/tracks/2", added), Ok(None));
+        assert!(t == full, "after the insertion");
+        // Removed: the second taken out, then from the third to the last, each to the number
+        // before it.
+        assert!(t.remove("/tracks/2").is_some());
+        for k in 3..=N + 1 {
+            let (old, new) = (format!("/tracks/{k}"), format!("/tracks/{}", k - 1));
+            assert_eq!(t.rename(&old, &new), Renamed::Moved, "{old} to {new}");
+        }
+        assert!(t == read(&tracks(&before)), "after the removal");
+    }
+
+    #[test]
+    fn what_cannot_be_applied_is_said() {
+        let doc = r#"{"FULL_PATH":"/","CONTENTS":{"a":{"FULL_PATH":"/a","CONTENTS":{
+            "x":{"FULL_PATH":"/a/x","TYPE":"i","VALUE":[1]},
+            "y":{"FULL_PATH":"/a/y","TYPE":"i","VALUE":[2]}}}}}"#;
+        let mut t = read(doc);
+        for (old, new) in [
+            ("/", "/b"),
+            ("/a", "/"),
+            ("/a/x", "/a/x"),
+            ("/a", "/a/x/below"),
+        ] {
+            assert_eq!(t.rename(old, new), Renamed::Invalid, "{old} to {new}");
+        }
+        assert_eq!(t.rename("/a/never", "/a/z"), Renamed::UnknownOld);
+        assert_eq!(t, read(doc), "nothing moved");
+        // A name taken: this tree had parted from the server's, and the node moved replaces
+        // what was there.
+        assert_eq!(t.rename("/a/x", "/a/y"), Renamed::Replaced);
+        let replaced = r#"{"FULL_PATH":"/","CONTENTS":{"a":{"FULL_PATH":"/a","CONTENTS":{
+            "y":{"FULL_PATH":"/a/y","TYPE":"i","VALUE":[1]}}}}}"#;
+        assert_eq!(t, read(replaced));
+        // To a parent this tree does not hold: the node leaves it.
+        assert_eq!(t.rename("/a/y", "/not/loaded/y"), Renamed::UnknownParent);
+        let left = r#"{"FULL_PATH":"/","CONTENTS":{"a":{"FULL_PATH":"/a","CONTENTS":{}}}}"#;
+        assert_eq!(t, read(left));
     }
 
     #[test]

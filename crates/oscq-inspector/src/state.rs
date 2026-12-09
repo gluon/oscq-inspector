@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use oscq_core::document::parse_value;
-use oscq_core::ws::{is_within, renamed};
+use oscq_core::ws::{is_within, parent_path, renamed};
 use oscq_core::{
     AttributeReply, Diagnostic, DiscoveredServer, Event, HostInfo, Node, Origin, OscDestination,
-    PeerClient, Peers, SendBlocked, ServerId, TransportState, UserFacingError,
+    PeerClient, Peers, Renamed, SendBlocked, ServerId, TransportState, UserFacingError,
 };
 use rosc::OscType;
 
@@ -41,13 +41,32 @@ pub enum WsState {
     Lost { retry_in: Duration, reason: String },
 }
 
+/// A body received on its own, exactly as it arrived.
+#[derive(Debug, Clone)]
+pub struct RawBody {
+    pub text: Arc<str>,
+    /// How many renames [`TreeState::renames`] held when it arrived: the later ones are not in
+    /// it, and a node they moved is in it under the path it had before them.
+    pub since: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct TreeState {
     pub root: Node,
     /// The body of the root document, exactly as received.
     pub raw: Arc<str>,
-    /// Bodies of subtrees fetched on their own, by full path, exactly as received.
-    pub raw_subtrees: HashMap<String, Arc<str>>,
+    /// Bodies of subtrees fetched on their own, by the full path of their node as it is now.
+    pub raw_subtrees: HashMap<String, RawBody>,
+    /// The renames the server announced since the tree loaded that moved a node here, in order,
+    /// old path then new. They are applied in place, so the bodies received before them hold
+    /// the nodes they moved under their former paths: undone from the last, they lead from a
+    /// node's path now back to the one it had in a body ([`TreeState::received_path`]).
+    pub renames: Vec<(String, String)>,
+    /// A change made in place, a rename, a removal or a node put in, has left `paths` and
+    /// `nodes` behind. [`TreeState::settle`] rebuilds them once for a burst, where rebuilding
+    /// them after each of the 4 478 renames of a track inserted then removed at the head of
+    /// 2 240 would hold the window for minutes.
+    pub unsettled: bool,
     pub expanded: HashSet<String>,
     /// Containers whose subtree has been fetched since the tree loaded.
     pub fetched: HashSet<String>,
@@ -70,12 +89,43 @@ impl TreeState {
     fn reindex(&mut self) {
         self.paths = tree::index_paths(&self.root);
         self.nodes = self.root.count();
+        self.unsettled = false;
+    }
+
+    /// Rebuilds what changes made in place left behind, once for all of them.
+    pub fn settle(&mut self) {
+        if self.unsettled {
+            self.reindex();
+        }
     }
 
     pub fn node(&self, path: &str) -> Option<&Node> {
+        if self.unsettled {
+            return self.root.at(path);
+        }
         self.paths
             .get(path)
             .and_then(|i| tree::node_at(&self.root, i))
+    }
+
+    fn node_mut(&mut self, path: &str) -> Option<&mut Node> {
+        if self.unsettled {
+            return self.root.at_mut(path);
+        }
+        let index = self.paths.get(path)?;
+        tree::node_at_mut(&mut self.root, index)
+    }
+
+    /// The path the node now at `path` had in a body received when [`TreeState::renames`] held
+    /// `since` renames: the renames made since then, undone from the last.
+    pub fn received_path(&self, path: &str, since: usize) -> String {
+        let mut p = path.to_owned();
+        for (old, new) in self.renames.get(since..).unwrap_or_default().iter().rev() {
+            if let Some(before) = renamed(&p, new, old) {
+                p = before;
+            }
+        }
+        p
     }
 }
 
@@ -345,6 +395,11 @@ pub struct AppState {
     pub global_error: Option<String>,
     /// Whether discovery can reach the network at all.
     pub local_network: LocalNetwork,
+    /// Subtrees to read, asked for by the events applied: what the server holds at a path a
+    /// node was renamed to from a path this tree did not hold, or the parent of a rename that
+    /// found this tree parted from the server's. The UI takes them and sends a
+    /// [`oscq_core::Command::RefreshTree`] for each.
+    pub reads: Vec<(ServerId, String)>,
 }
 
 impl AppState {
@@ -358,6 +413,13 @@ impl AppState {
 
     pub fn selected_entry(&self) -> Option<&ServerEntry> {
         self.selected.and_then(|id| self.entry(id))
+    }
+
+    /// Rebuilds, once, what the events applied changed in place: see [`TreeState::settle`].
+    pub fn settle(&mut self) {
+        for t in self.servers.iter_mut().filter_map(|e| e.tree.as_mut()) {
+            t.settle();
+        }
     }
 
     /// Removes a server entry, its tree and traffic with it.
@@ -500,11 +562,21 @@ impl AppState {
                 if let Some(e) = self.entry_mut(server_id)
                     && let value_supported = e.value_supported()
                     && let Some(t) = e.tree.as_mut()
-                    && let Some(index) = tree::find(&t.root, &path)
-                    && let Some(node) = tree::node_at_mut(&mut t.root, &index)
                 {
-                    *node = report.root;
-                    t.raw_subtrees.insert(path.clone(), raw);
+                    // A node held here is replaced. One the server added since is put in under
+                    // its parent: a PATH_ADDED reads that node alone. One whose parent this
+                    // tree does not hold has nowhere to go.
+                    match t.node_mut(&path) {
+                        Some(node) => *node = report.root,
+                        None => {
+                            if t.root.insert(&path, report.root).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let since = t.renames.len();
+                    t.raw_subtrees
+                        .insert(path.clone(), RawBody { text: raw, since });
                     t.fetched.insert(path.clone());
                     let prefix = if path == "/" {
                         "/".to_owned()
@@ -519,7 +591,7 @@ impl AppState {
                     t.unavailable
                         .retain(|p| *p != path && !p.starts_with(&prefix));
                     t.version += 1;
-                    t.reindex();
+                    t.unsettled = true;
                 }
             }
             Event::ValueChanged {
@@ -528,21 +600,18 @@ impl AppState {
                 value,
             } => {
                 if let Some(t) = self.entry_mut(server_id).and_then(|e| e.tree.as_mut()) {
-                    let node = t
-                        .paths
-                        .get(&path)
-                        .and_then(|i| tree::node_at_mut(&mut t.root, i));
-                    match (value, node) {
-                        (AttributeReply::Value(v), Some(node)) => {
-                            node.value = Some(parse_value(v));
-                            t.pending.remove(&path);
-                            t.unavailable.remove(&path);
+                    match value {
+                        AttributeReply::Value(v) => {
+                            if let Some(node) = t.node_mut(&path) {
+                                node.value = Some(parse_value(v));
+                                t.pending.remove(&path);
+                                t.unavailable.remove(&path);
+                            }
                         }
                         // No value read: what the user sent stays shown, unconfirmed.
-                        (AttributeReply::Unsupported | AttributeReply::NoContent, _) => {
+                        AttributeReply::Unsupported | AttributeReply::NoContent => {
                             t.unavailable.insert(path);
                         }
-                        (AttributeReply::Value(_), None) => {}
                     }
                 }
             }
@@ -568,7 +637,7 @@ impl AppState {
                     }
                 }
             }
-            // The parent's subtree arrives on its own; nothing to keep for the new path.
+            // The node added arrives on its own, read alone, as a subtree at its path.
             Event::PathAdded { .. } => {}
             Event::PathRemoved { server_id, path } => {
                 if let Some(e) = self.entry_mut(server_id) {
@@ -579,6 +648,11 @@ impl AppState {
                         t.expanded.retain(|p| !is_within(p, &path));
                         t.fetched.retain(|p| !is_within(p, &path));
                         t.raw_subtrees.retain(|p, _| !is_within(p, &path));
+                        // The node leaves the tree where it is: nothing is read.
+                        if t.root.remove(&path).is_some() {
+                            t.version += 1;
+                            t.unsettled = true;
+                        }
                     }
                 }
             }
@@ -587,26 +661,52 @@ impl AppState {
                 old,
                 new,
             } => {
-                if let Some(e) = self.entry_mut(server_id) {
-                    let set = |s: &mut HashSet<String>| {
-                        *s = s
-                            .drain()
-                            .map(|p| renamed(&p, &old, &new).unwrap_or(p))
-                            .collect();
-                    };
-                    set(&mut e.listening);
-                    if let Some(t) = e.tree.as_mut() {
-                        set(&mut t.unavailable);
-                        set(&mut t.expanded);
-                        t.pending = t
-                            .pending
-                            .drain()
-                            .map(|(p, v)| (renamed(&p, &old, &new).unwrap_or(p), v))
-                            .collect();
-                        // Reloaded from the parents, whose bodies replace these.
-                        t.fetched.retain(|p| !is_within(p, &old));
-                        t.raw_subtrees.retain(|p, _| !is_within(p, &old));
-                    }
+                let Some(e) = self.entry_mut(server_id) else {
+                    return;
+                };
+                let set = |s: &mut HashSet<String>| {
+                    *s = s
+                        .drain()
+                        .map(|p| renamed(&p, &old, &new).unwrap_or(p))
+                        .collect();
+                };
+                set(&mut e.listening);
+                let Some(t) = e.tree.as_mut() else {
+                    return;
+                };
+                set(&mut t.unavailable);
+                set(&mut t.expanded);
+                set(&mut t.fetched);
+                t.pending = t
+                    .pending
+                    .drain()
+                    .map(|(p, v)| (renamed(&p, &old, &new).unwrap_or(p), v))
+                    .collect();
+                t.raw_subtrees = t
+                    .raw_subtrees
+                    .drain()
+                    .map(|(p, b)| (renamed(&p, &old, &new).unwrap_or(p), b))
+                    .collect();
+                // The node moves where it is, its values with it: nothing is read.
+                let outcome = t.root.rename(&old, &new);
+                let read = match outcome {
+                    Renamed::Invalid => return,
+                    Renamed::Moved | Renamed::UnknownParent => None,
+                    // A server renames only to a free name: this tree had parted from the
+                    // server's, and the parent, read once, puts it right.
+                    Renamed::Replaced => Some(parent_path(&new)),
+                    // Nothing here moved. What the server holds at the new path is read alone,
+                    // as an addition, unless its parent was never loaded here: there is then
+                    // nothing to show it in.
+                    Renamed::UnknownOld => t.root.at(&parent_path(&new)).map(|_| new.clone()),
+                };
+                if matches!(outcome, Renamed::Moved | Renamed::Replaced) {
+                    t.renames.push((old, new));
+                }
+                t.version += 1;
+                t.unsettled = true;
+                if let Some(path) = read {
+                    self.reads.push((server_id, path));
                 }
             }
             Event::TrafficLogged(r) => {
@@ -640,6 +740,40 @@ impl AppState {
                 }
             }
         }
+    }
+}
+
+/// Documents of numbered tracks, for the tests of renames: `/tracks/1` to `/tracks/n`, each
+/// carrying the identity of the track it holds in a value below it, so that a track moved to
+/// the wrong place shows.
+#[cfg(test)]
+pub(crate) mod tracks {
+    /// The body of track `id` at `/tracks/{n}`.
+    pub fn track(n: usize, id: usize) -> String {
+        format!(
+            r#"{{"FULL_PATH":"/tracks/{n}","CONTENTS":{{"id":{{"FULL_PATH":"/tracks/{n}/id","TYPE":"i","ACCESS":3,"VALUE":[{id}]}}}}}}"#
+        )
+    }
+
+    /// The body of `/tracks` holding the tracks `ids` in that order.
+    pub fn body(ids: &[usize]) -> String {
+        let tracks: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!(r#""{}":{}"#, i + 1, track(i + 1, *id)))
+            .collect();
+        format!(
+            r#"{{"FULL_PATH":"/tracks","CONTENTS":{{{}}}}}"#,
+            tracks.join(",")
+        )
+    }
+
+    /// The root document holding [`body`].
+    pub fn doc(ids: &[usize]) -> String {
+        format!(
+            r#"{{"FULL_PATH":"/","CONTENTS":{{"tracks":{}}}}}"#,
+            body(ids)
+        )
     }
 }
 
@@ -884,7 +1018,7 @@ mod tests {
         });
         let t = st.entry(id).unwrap().tree.as_ref().unwrap();
         assert!(t.root.find("/a/y").is_some() && t.root.find("/a/x").is_none());
-        assert_eq!(t.raw_subtrees.get("/a").map(|r| &**r), Some(sub));
+        assert_eq!(t.raw_subtrees.get("/a").map(|r| &*r.text), Some(sub));
         assert!(t.fetched.contains("/a"));
         assert!(t.expanded.contains("/a"), "expansion kept");
 
@@ -966,6 +1100,15 @@ mod tests {
         assert!(e.listening.contains("/b"));
         assert!(t.expanded.contains("/c") && !t.expanded.contains("/a"));
         assert_eq!(t.pending.get("/c/x"), Some(&vec![OscType::Float(0.3)]));
+        // The node moved in the tree, found by its new path before the index is rebuilt.
+        assert!(t.node("/c/x").is_some() && t.node("/a").is_none());
+        assert_eq!(t.node("/c/x").unwrap().full_path, "/c/x");
+        assert_eq!(t.renames, [("/a".to_owned(), "/c".to_owned())]);
+        assert!(st.reads.is_empty(), "nothing read: {:?}", st.reads);
+        st.settle();
+        let t = st.entry(id).unwrap().tree.as_ref().unwrap();
+        assert!(t.paths.contains_key("/c/x"));
+        assert!(!t.paths.contains_key("/a/x"));
 
         st.apply(Event::PathRemoved {
             server_id: id,
@@ -975,6 +1118,9 @@ mod tests {
         let t = e.tree.as_ref().unwrap();
         assert_eq!(e.listening.iter().collect::<Vec<_>>(), [&"/b".to_owned()]);
         assert!(t.pending.is_empty() && t.expanded.is_empty());
+        assert!(t.node("/c").is_none(), "removed in place");
+        assert!(t.node("/b").is_some());
+        assert!(st.reads.is_empty(), "nothing read: {:?}", st.reads);
 
         st.apply(Event::TransportState {
             server_id: id,
@@ -988,6 +1134,109 @@ mod tests {
         let e = st.entry(id).unwrap();
         assert_eq!(e.ws, WsState::Absent);
         assert!(e.listening.is_empty());
+    }
+
+    /// A track inserted at the second place of 2 240, then removed, as the REAPER server of
+    /// PRISM announces them: 4 478 renames, which OSCQuery Inspector 0.7.0 answered by reading
+    /// the whole of `/tracks` for each. Applied in place, the tree is the one a full read gives,
+    /// its index too, and not one read is asked; the node added is read alone, by the service.
+    #[test]
+    fn a_cascade_applied_in_place_is_a_full_read_and_reads_nothing() {
+        const N: usize = 2240;
+        let mut st = AppState::default();
+        let s = server();
+        let id = s.id;
+        st.apply(Event::ServerFound(s));
+        let ids: Vec<usize> = (1..=N).collect();
+        let raw = tracks::doc(&ids);
+        st.apply(Event::TreeLoaded {
+            server_id: id,
+            raw: Arc::from(raw.as_str()),
+            report: parse_document(raw.as_bytes()).unwrap(),
+        });
+        let rename = |st: &mut AppState, old: usize, new: usize| {
+            st.apply(Event::PathRenamed {
+                server_id: id,
+                old: format!("/tracks/{old}"),
+                new: format!("/tracks/{new}"),
+            });
+        };
+        let full = |ids: &[usize]| parse_document(tracks::doc(ids).as_bytes()).unwrap().root;
+        let id_at = |st: &AppState, n: usize| {
+            let t = st.entry(id).unwrap().tree.as_ref().unwrap();
+            let node = t.node(&format!("/tracks/{n}/id"));
+            crate::widget::value_f64(node.and_then(|n| n.value.as_ref()), 0)
+        };
+
+        for k in (2..=N).rev() {
+            rename(&mut st, k, k + 1);
+        }
+        let added = tracks::track(2, 0);
+        st.apply(Event::SubtreeLoaded {
+            server_id: id,
+            path: "/tracks/2".into(),
+            raw: Arc::from(added.as_str()),
+            report: parse_document(added.as_bytes()).unwrap(),
+        });
+        st.settle();
+        let mut inserted = ids.clone();
+        inserted.insert(1, 0);
+        let t = st.entry(id).unwrap().tree.as_ref().unwrap();
+        assert!(t.root == full(&inserted), "inserted: not a full read");
+        assert!(t.paths == tree::index_paths(&t.root), "index rebuilt");
+        assert_eq!(t.nodes, t.root.count());
+        assert_eq!(id_at(&st, 2), Some(0.0));
+        assert_eq!(id_at(&st, N + 1), Some(N as f64));
+
+        st.apply(Event::PathRemoved {
+            server_id: id,
+            path: "/tracks/2".into(),
+        });
+        for k in 3..=N + 1 {
+            rename(&mut st, k, k - 1);
+        }
+        st.settle();
+        let t = st.entry(id).unwrap().tree.as_ref().unwrap();
+        assert!(t.root == full(&ids), "removed: not a full read");
+        assert!(t.paths == tree::index_paths(&t.root), "index rebuilt");
+        assert_eq!(t.renames.len(), 2 * (N - 1));
+        assert!(st.reads.is_empty(), "{:?}", st.reads);
+    }
+
+    /// What a rename cannot apply alone is read once, and only that: the new path of a node
+    /// this tree did not hold, or the parent of a node a rename found still here, which says
+    /// this tree had parted from the server's. A node renamed out of this tree leaves it, and
+    /// nothing is read.
+    #[test]
+    fn a_rename_this_tree_cannot_apply_alone_reads_the_least() {
+        let mut st = AppState::default();
+        let s = server();
+        let id = s.id;
+        st.apply(Event::ServerFound(s));
+        loaded(&mut st, id);
+        let rename = |st: &mut AppState, old: &str, new: &str| {
+            st.apply(Event::PathRenamed {
+                server_id: id,
+                old: old.into(),
+                new: new.into(),
+            });
+            std::mem::take(&mut st.reads)
+        };
+        // The new path alone, its parent being held.
+        let read = rename(&mut st, "/nowhere", "/a/q");
+        assert_eq!(read, [(id, "/a/q".to_owned())]);
+        // Nothing: no parent to show it in.
+        assert!(rename(&mut st, "/nowhere", "/zz/q").is_empty());
+        // Onto a node still held: the parent, once.
+        assert_eq!(rename(&mut st, "/b", "/a/x"), [(id, "/a".to_owned())]);
+        // Out of this tree, and into itself: nothing.
+        assert!(rename(&mut st, "/a/x", "/zz/x").is_empty());
+        assert!(rename(&mut st, "/a", "/a/in").is_empty());
+        st.settle();
+        let t = st.entry(id).unwrap().tree.as_ref().unwrap();
+        assert!(t.node("/a").is_some() && t.node("/a/x").is_none() && t.node("/b").is_none());
+        // Only the renames that moved a node here are kept, for the bodies received before.
+        assert_eq!(t.renames, [("/b".to_owned(), "/a/x".to_owned())]);
     }
 
     #[test]
