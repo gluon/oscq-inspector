@@ -321,3 +321,8 @@ Case: commit `edaa25f` of the branch `void/path-renamed-in-place`, 2026-12-09. f
 
 A job cancelled after 15 minutes without running a step is GitHub's macOS queue, not the commit. Its annotation reads "The job was not acquired by Runner of type hosted even after multiple attempts". Run it again, or run the same commands on a Mac.
 Case: `fmt, clippy, test (macos-latest)` on `f2a5e03`, 2026-12-09, while `budgets` and `real binary` passed on macOS in the same run.
+
+## Tests
+
+A test that removes its scratch folder races the writes the app still has in flight there. The window saves its config in a blocking task on the harness's runtime, and a test that waits for a file job does not wait for that save: `open_project` starts one in the very frame the test stops waiting. Removed while the save still runs, the folder fails with ENOTEMPTY if the save creates or renames its file during `remove_dir_all`, and is written back whole if the save lands after it. On a Mac running the test alone the save had always finished, so neither showed. Drop the harness before removing the folder: its runtime, dropped, waits for its blocking tasks.
+Case: `app::tests::a_project_saved_opens_again_and_the_one_it_replaces_is_kept`, DirectoryNotEmpty (os 39) once on ubuntu-22.04 in run 48406731999, 2026-12-09. On the Mac, 1 100 runs alone, at rest and under load: no failure, and never a save in flight at the removal. On ubuntu-22.04 (run 48479444278), 500 runs: no failure either, but a save in flight at the removal in 3 of the 250 runs of the whole suite, none alone. Every save made to wait 200 ms before writing (run 48502870184): the folder came back after the test in 100 runs of 100 before the fix, and in none of 100 with it, 100 more with it as committed.
