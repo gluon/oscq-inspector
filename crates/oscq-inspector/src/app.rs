@@ -809,9 +809,12 @@ impl InspectorApp {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        let mut more = true;
+        let mut pins_moved = false;
         for _ in 0..EVENTS_PER_FRAME {
             let Ok(event) = self.backend.events.try_recv() else {
-                return;
+                more = false;
+                break;
             };
             let restore = match &event {
                 Event::ServerFound(s)
@@ -823,24 +826,81 @@ impl InspectorApp {
                 }
                 _ => None,
             };
-            if let Event::PathRenamed { old, new, .. } = &event {
-                let moved = |p: &mut String| {
-                    if let Some(n) = oscq_core::ws::renamed(p, old, new) {
-                        *p = n;
-                    }
-                };
-                if let Some(p) = self.view.selected_path.as_mut() {
-                    moved(p);
-                }
+            if let Event::PathRenamed {
+                server_id,
+                old,
+                new,
+            } = &event
+            {
+                pins_moved |= self.follow_rename(*server_id, old, new);
             }
             tracing::trace!(target: "oscq_inspector::event", kind = event_kind(&event));
             self.state.apply(event);
+            // What an event could not settle without the server: a rename from a path this
+            // tree did not hold, or one that found it parted from the server's.
+            for (server_id, from_path) in self.state.reads.drain(..) {
+                let _ = self.backend.commands.send(Command::RefreshTree {
+                    server_id,
+                    from_path,
+                });
+            }
             if let Some(id) = restore {
                 self.act(ctx, Action::SelectServer(id));
             }
         }
-        // More waiting: come back next frame rather than block this one.
-        ctx.request_repaint();
+        // The path index is rebuilt here, once for the frame's events: a burst of renames
+        // changes the tree in place thousands of times.
+        self.state.settle();
+        if pins_moved {
+            self.save_config(ctx);
+        }
+        if more {
+            // More waiting: come back next frame rather than block this one.
+            ctx.request_repaint();
+        }
+    }
+
+    /// What the window holds of a node follows it when its server renames it: the selection,
+    /// the text being typed into it, a drag being sent to it, and its pin, which is kept in the
+    /// config. Returns whether a pin moved, so that the config is saved once for a burst.
+    fn follow_rename(&mut self, server_id: ServerId, old: &str, new: &str) -> bool {
+        let moved = |p: &mut String| match oscq_core::ws::renamed(p, old, new) {
+            Some(n) => {
+                *p = n;
+                true
+            }
+            None => false,
+        };
+        if self.state.selected == Some(server_id) {
+            if let Some(p) = self.view.selected_path.as_mut() {
+                moved(p);
+            }
+            self.view.text_buffers = std::mem::take(&mut self.view.text_buffers)
+                .into_iter()
+                .map(|(mut p, text)| {
+                    moved(&mut p);
+                    (p, text)
+                })
+                .collect();
+            self.view.drag_open = std::mem::take(&mut self.view.drag_open)
+                .into_iter()
+                .map(|mut p| {
+                    moved(&mut p);
+                    p
+                })
+                .collect();
+        }
+        let Some(key) = self.state.entry(server_id).map(|e| e.key()) else {
+            return false;
+        };
+        let Some(pins) = self.config.pinned_paths.get_mut(&key) else {
+            return false;
+        };
+        let mut any = false;
+        for p in pins.iter_mut() {
+            any |= moved(p);
+        }
+        any
     }
 
     fn flush_limiter(&mut self, ctx: &egui::Context) {
@@ -4660,8 +4720,15 @@ fn json_tab(ui: &mut egui::Ui, entry: &ServerEntry, view: &mut View, actions: &m
         });
 }
 
+/// The line the JSON tab puts above a node renamed since the body it is shown from arrived.
+fn received_note(received: &str, now: &str) -> String {
+    format!("received as {received}, renamed {now} since; its FULL_PATH is the one received")
+}
+
 /// The exact received text for the selection: from the nearest subtree fetched on its own, or
-/// from the root document.
+/// from the root document. A node the server renamed since that body arrived is in it under
+/// the path it had then: it is looked up there, and the note says so, its `FULL_PATH` in the
+/// text being the one received.
 fn selected_raw(t: &crate::state::TreeState, selected: Option<&str>) -> (String, Option<String>) {
     let Some(sel) = selected else {
         return (t.raw.to_string(), None);
@@ -4676,20 +4743,45 @@ fn selected_raw(t: &crate::state::TreeState, selected: Option<&str>) -> (String,
     // Walk from the selection up to the root, looking for a subtree body fetched on its own.
     for depth in (0..=index.len()).rev() {
         let path = tree::node_at(&t.root, &index[..depth]).map(|n| n.full_path.clone());
-        let raw = match (depth, &path) {
-            (0, _) => Some(t.raw.clone()),
-            (_, Some(p)) => t.raw_subtrees.get(p).cloned(),
+        let body = match (depth, &path) {
+            (0, _) => Some((t.raw.clone(), 0)),
+            (_, Some(p)) => t.raw_subtrees.get(p).map(|b| (b.text.clone(), b.since)),
             _ => None,
         };
-        if let Some(raw) = raw {
-            return match json_view::raw_subtree(&raw, &names[depth..]) {
-                Some(s) => (s.to_owned(), None),
-                None => (
-                    raw.to_string(),
-                    Some("subtree not found in the received text, whole body shown".into()),
-                ),
+        let Some((raw, since)) = body else {
+            continue;
+        };
+        let received = t.received_path(sel, since);
+        let names = if received == sel {
+            names[depth..].to_vec()
+        } else {
+            // The names it had in that body, below the node the body is of. A node a rename
+            // brought under that one since is not in it: a body further up may hold it.
+            let holder = t.received_path(path.as_deref().unwrap_or("/"), since);
+            let below = if holder == "/" {
+                Some(received.as_str())
+            } else {
+                received
+                    .strip_prefix(holder.as_str())
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
             };
-        }
+            let Some(below) = below else {
+                continue;
+            };
+            below
+                .split('/')
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let note = (received != sel).then(|| received_note(&received, sel));
+        return match json_view::raw_subtree(&raw, &names) {
+            Some(s) => (s.to_owned(), note),
+            None => (
+                raw.to_string(),
+                Some("subtree not found in the received text, whole body shown".into()),
+            ),
+        };
     }
     (t.raw.to_string(), None)
 }
@@ -5437,6 +5529,16 @@ mod tests {
         dir
     }
 
+    /// Removes a test's scratch folder once nothing of the app can write into it any more. The
+    /// window saves its config in a blocking task on the harness's runtime, which a test waiting
+    /// for a file job does not wait for: the folder removed while a save is still writing there
+    /// fails with ENOTEMPTY. The harness is dropped first, and its runtime returns from its drop
+    /// once each of those tasks has finished, or was cancelled before it started.
+    fn remove_scratch(h: Harness, dir: &std::path::Path) {
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A dialog that answers `path`, and the asks it was given.
     fn answering(path: PathBuf) -> (Picker, Arc<std::sync::Mutex<Vec<Ask>>>) {
         let asked: Arc<std::sync::Mutex<Vec<Ask>>> = Arc::default();
@@ -5557,7 +5659,7 @@ mod tests {
         assert_eq!(replaced.manual_entries.len(), 2);
         let note = h.app.view.note.clone().unwrap();
         assert!(note.contains("kept in"), "{note}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a file that is not a project opens nothing, and says why.
@@ -5586,7 +5688,7 @@ mod tests {
             !dir.join("config").join("exports").exists(),
             "nothing replaced, nothing kept"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a server list imports as manual entries, those not listed yet, as many as the
@@ -5636,7 +5738,7 @@ mod tests {
                 .iter()
                 .any(|e| e.server.origin == Origin::Manual && e.key() == "a.local:1")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a preset bank replaces every slot, the empty ones included, and the mark of the
@@ -5665,7 +5767,7 @@ mod tests {
             project::parse_presets(&std::fs::read(&out).unwrap()).unwrap(),
             bank
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.11: a cancelled dialog changes nothing; a second item while a dialog is open
@@ -5781,7 +5883,7 @@ mod tests {
                 .unwrap()
                 .contains(project::SERVERS_FORMAT)
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_scratch(h, &dir);
     }
 
     /// PRD 9.8: nodes pinned from the tree are listed in their own panel, whatever the tree
@@ -11893,6 +11995,101 @@ mod tests {
             selected_raw(&t, Some("/a")).0,
             r#"{"FULL_PATH":"/a","VALUE":[1.0],"TYPE":"f"}"#
         );
+    }
+
+    /// A server's renames move what the window holds of a node: the selection, and the pin,
+    /// kept in the config. The JSON tab shows a node renamed since its body arrived as it was
+    /// received, found under the path it had then, and says so. Nothing is read for them.
+    #[test]
+    fn renames_move_the_selection_the_pin_and_the_body_shown() {
+        use crate::state::tracks;
+        let mut h = harness();
+        let id = connected(&mut h, &tracks::doc(&[1, 2, 3]));
+        h.frame(Vec::new());
+        let key = h.app.state.entry(id).unwrap().key();
+        h.app
+            .config
+            .pinned_paths
+            .insert(key.clone(), vec!["/tracks/3/id".into()]);
+        h.app.view.selected_path = Some("/tracks/2/id".into());
+        // What the window asks for the selection and the pin, before any rename.
+        h.frame(Vec::new());
+        let _ = h.sent();
+        let rename = |h: &mut Harness, old: &str, new: &str| {
+            h.events
+                .send(Event::PathRenamed {
+                    server_id: id,
+                    old: old.into(),
+                    new: new.into(),
+                })
+                .unwrap();
+        };
+        let subtree = |h: &mut Harness, path: &str, raw: &str| {
+            h.events
+                .send(Event::SubtreeLoaded {
+                    server_id: id,
+                    path: path.into(),
+                    raw: Arc::from(raw),
+                    report: parse_document(raw.as_bytes()).unwrap(),
+                })
+                .unwrap();
+        };
+        let note = |received: &str, now: &str| Some(received_note(received, now));
+        let id_body = |n: usize, id: usize| {
+            format!(r#"{{"FULL_PATH":"/tracks/{n}/id","TYPE":"i","ACCESS":3,"VALUE":[{id}]}}"#)
+        };
+
+        // A track inserted at the second place, announced as the REAPER server of PRISM
+        // announces it: the tracks after it renamed from the last, then the track added, which
+        // the service reads alone.
+        rename(&mut h, "/tracks/3", "/tracks/4");
+        rename(&mut h, "/tracks/2", "/tracks/3");
+        h.events
+            .send(Event::PathAdded {
+                server_id: id,
+                path: "/tracks/2".into(),
+            })
+            .unwrap();
+        let added = tracks::track(2, 9);
+        subtree(&mut h, "/tracks/2", &added);
+        h.frame(Vec::new());
+        assert_eq!(h.app.view.selected_path.as_deref(), Some("/tracks/3/id"));
+        assert_eq!(h.app.config.pinned_paths[&key], ["/tracks/4/id"]);
+        let reads: Vec<Command> = h
+            .sent()
+            .into_iter()
+            .filter(|c| matches!(c, Command::RefreshTree { .. }))
+            .collect();
+        assert!(reads.is_empty(), "nothing read: {reads:?}");
+        let t = h.app.state.entry(id).unwrap().tree.as_ref().unwrap();
+        let full = parse_document(tracks::doc(&[1, 9, 2, 3]).as_bytes()).unwrap();
+        assert_eq!(t.root, full.root, "the tree a full read gives");
+        assert_eq!(
+            selected_raw(t, Some("/tracks/3/id")),
+            (id_body(2, 2), note("/tracks/2/id", "/tracks/3/id"))
+        );
+        assert_eq!(selected_raw(t, Some("/tracks/2")), (added, None));
+        assert_eq!(selected_raw(t, Some("/tracks/1/id")), (id_body(1, 1), None));
+
+        // A body of /tracks read after those, then renames: a track moved within it is found
+        // in it under its former name; one it did not hold, brought in since, in the root
+        // document, under the path it had there.
+        rename(&mut h, "/tracks/4", "/aside");
+        subtree(&mut h, "/tracks", &tracks::body(&[1, 9, 2]));
+        rename(&mut h, "/tracks/1", "/tracks/5");
+        rename(&mut h, "/aside", "/tracks/6");
+        h.frame(Vec::new());
+        let t = h.app.state.entry(id).unwrap().tree.as_ref().unwrap();
+        assert_eq!(
+            selected_raw(t, Some("/tracks/5/id")),
+            (id_body(1, 1), note("/tracks/1/id", "/tracks/5/id"))
+        );
+        assert_eq!(
+            selected_raw(t, Some("/tracks/6/id")),
+            (id_body(3, 3), note("/tracks/3/id", "/tracks/6/id"))
+        );
+        assert_eq!(selected_raw(t, Some("/tracks/3/id")), (id_body(3, 2), None));
+        assert_eq!(h.app.config.pinned_paths[&key], ["/tracks/6/id"]);
     }
 
     #[test]

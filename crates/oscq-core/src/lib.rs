@@ -17,7 +17,7 @@ pub mod ws;
 pub use client::{AttributeReply, ClientConfig, ClientError, Document, OscQueryClient};
 pub use document::{Diagnostic, DiagnosticKind, DocumentError, ParseReport, parse_document};
 pub use host_info::{HostInfo, OscDestination, OscTransport, PortSource, SendBlocked};
-pub use model::{Access, ArgEntry, ClipMode, Node, PerArg, Range};
+pub use model::{Access, ArgEntry, ClipMode, Node, PerArg, Range, Renamed};
 pub use osc::{CoerceError, OscError, OscUdpSender};
 pub use path::{OscPath, PathError};
 pub use peers::{PeerClient, PeerSender, Peers, PeersError, PeersReading};

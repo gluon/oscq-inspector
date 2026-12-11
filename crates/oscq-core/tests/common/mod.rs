@@ -40,6 +40,8 @@ pub enum Reply {
     NoContent,
     /// Accept the request and never answer.
     Hang,
+    /// The reply, after a delay: a read that stays in flight that long.
+    After(Duration, Box<Reply>),
 }
 
 impl Reply {
@@ -69,6 +71,9 @@ pub struct SyntheticServer {
 pub enum Push {
     /// A text frame, as is.
     Text(String),
+    /// Text frames, as they are and in this order, in one push: a burst larger than the push
+    /// queue, which would drop what overflows it.
+    Texts(Vec<String>),
     /// An OSC message, sent only by the sessions listening to its path, as a real server does.
     Osc(String, Vec<OscType>),
     /// A binary frame, as is, to every session.
@@ -116,6 +121,8 @@ pub struct WsControl {
     values: Mutex<HashMap<String, Vec<OscType>>>,
     /// Targets of the plain GET requests received, in order.
     requests: Mutex<Vec<String>>,
+    /// Per target, the requests being answered now, and the most there have been at once.
+    in_flight: Mutex<HashMap<String, (usize, usize)>>,
     peers: Mutex<PeersMode>,
     /// The sessions open now, by the order they opened in.
     open: Mutex<BTreeMap<usize, Session>>,
@@ -135,6 +142,7 @@ impl WsControl {
             sessions: AtomicUsize::new(0),
             values: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(HashMap::new()),
             peers: Mutex::new(PeersMode::Off),
             open: Mutex::new(BTreeMap::new()),
             extra_clients: Mutex::new(Vec::new()),
@@ -160,6 +168,36 @@ impl WsControl {
     /// Targets of the plain GET requests received so far, in order.
     pub fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// How many plain GET requests of `target` have been received so far.
+    pub fn requests_of(&self, target: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| *r == target)
+            .count()
+    }
+
+    /// The most requests of `target` this server has been answering at once.
+    pub fn most_in_flight(&self, target: &str) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .get(target)
+            .map_or(0, |(_, most)| *most)
+    }
+
+    fn flight(&self, target: &str, start: bool) {
+        let mut all = self.in_flight.lock().unwrap();
+        let (now, most) = all.entry(target.to_owned()).or_default();
+        if start {
+            *now += 1;
+            *most = (*most).max(*now);
+        } else {
+            *now = now.saturating_sub(1);
+        }
     }
 
     /// The reply to `/?PEERS` as it stands: one `CLIENTS` entry per open session, with only the
@@ -345,6 +383,19 @@ async fn serve(
         .unwrap_or("")
         .to_owned();
     ws.requests.lock().unwrap().push(target.clone());
+    ws.flight(&target, true);
+    let answered = answer(&mut stream, &target, routes, ws).await;
+    ws.flight(&target, false);
+    answered
+}
+
+/// The answer to a plain GET of `target`.
+async fn answer(
+    stream: &mut TcpStream,
+    target: &str,
+    routes: &HashMap<String, Reply>,
+    ws: &WsControl,
+) -> std::io::Result<()> {
     // A value pushed over the WebSocket is the server's current value: `?VALUE` answers it.
     let pushed = target
         .strip_suffix("?VALUE")
@@ -354,20 +405,25 @@ async fn serve(
             Reply::json(body.to_string())
         });
     // `?PEERS` on the root only; a reply the test put in the route table wins.
-    let peers = || match (target.as_str(), *ws.peers.lock().unwrap()) {
+    let peers = || match (target, *ws.peers.lock().unwrap()) {
         ("/?PEERS", PeersMode::Serve) => Some(Reply::json(ws.peers_json().to_string())),
         ("/?PEERS", PeersMode::Fail) => Some(Reply::Body(500, Vec::new())),
         _ => None,
     };
-    let reply = pushed
-        .or_else(|| routes.get(&target).cloned())
+    let mut reply = pushed
+        .or_else(|| routes.get(target).cloned())
         .or_else(peers)
         .unwrap_or(Reply::Body(404, Vec::new()));
+    while let Reply::After(delay, then) = reply {
+        tokio::time::sleep(delay).await;
+        reply = *then;
+    }
     let response = match reply {
         Reply::Hang => {
             tokio::time::sleep(Duration::from_secs(60)).await;
             return Ok(());
         }
+        Reply::After(..) => unreachable!("unwrapped above"),
         Reply::NoContent => b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec(),
         Reply::Body(status, body) => {
             let mut r = format!(
@@ -428,6 +484,17 @@ async fn ws_session(
             p = pushes.recv() => {
                 let frame = match p {
                     Ok(Push::Text(t)) => Message::text(t),
+                    Ok(Push::Texts(texts)) => {
+                        for t in texts {
+                            if sink.feed(Message::text(t)).await.is_err() {
+                                return;
+                            }
+                        }
+                        if sink.flush().await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     Ok(Push::Osc(addr, args)) => {
                         if !listens.contains(&addr) {
                             continue;
