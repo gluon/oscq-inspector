@@ -348,6 +348,22 @@ struct Owned {
     discovery: oscq_discovery::MdnsSdDiscovery,
 }
 
+/// What the window held of a node when a rename gave the node's name to another one.
+///
+/// A server that swaps two nodes with no name in between, as LiveOSCQuery does for a track
+/// moved, renames `/1` to `/2` while `/2` is still held, then `/2` to `/1`: the second speaks of
+/// the node that was at `/2` before the burst, not of the one the first has just put there.
+struct Displaced {
+    server_id: ServerId,
+    /// The name taken.
+    at: String,
+    /// The pins at and below it. They stay in the config meanwhile, at the address they had.
+    pins: Vec<String>,
+    selected: Option<String>,
+    text_buffers: std::collections::HashMap<String, String>,
+    drag_open: std::collections::HashSet<String>,
+}
+
 pub struct InspectorApp {
     state: AppState,
     backend: Backend,
@@ -356,6 +372,9 @@ pub struct InspectorApp {
     history: ManualHistory,
     view: View,
     limiter: RateLimiter<SendReq>,
+    /// What stood at the names a burst of renames has given to other nodes, until the burst
+    /// says where it goes.
+    displaced: Vec<Displaced>,
     started: Instant,
     /// The wall clock time discovery began, as the server pane says it: "14:05".
     searching_since: String,
@@ -463,6 +482,7 @@ impl InspectorApp {
             history,
             view: View::default(),
             limiter: RateLimiter::new(INTERVAL),
+            displaced: Vec::new(),
             started: Instant::now(),
             searching_since: clock_time(std::time::SystemTime::now()),
             io_tx,
@@ -833,6 +853,8 @@ impl InspectorApp {
             } = &event
             {
                 pins_moved |= self.follow_rename(*server_id, old, new);
+            } else {
+                pins_moved |= self.end_renames(&event);
             }
             tracing::trace!(target: "oscq_inspector::event", kind = event_kind(&event));
             self.state.apply(event);
@@ -863,44 +885,127 @@ impl InspectorApp {
     /// What the window holds of a node follows it when its server renames it: the selection,
     /// the text being typed into it, a drag being sent to it, and its pin, which is kept in the
     /// config. Returns whether a pin moved, so that the config is saved once for a burst.
+    ///
+    /// Called before the tree takes the rename, so that the tree still says whether another
+    /// node holds the new name.
     fn follow_rename(&mut self, server_id: ServerId, old: &str, new: &str) -> bool {
-        let moved = |p: &mut String| match oscq_core::ws::renamed(p, old, new) {
-            Some(n) => {
-                *p = n;
-                true
-            }
-            None => false,
-        };
-        if self.state.selected == Some(server_id) {
-            if let Some(p) = self.view.selected_path.as_mut() {
-                moved(p);
-            }
-            self.view.text_buffers = std::mem::take(&mut self.view.text_buffers)
-                .into_iter()
-                .map(|(mut p, text)| {
-                    moved(&mut p);
-                    (p, text)
-                })
-                .collect();
-            self.view.drag_open = std::mem::take(&mut self.view.drag_open)
-                .into_iter()
-                .map(|mut p| {
-                    moved(&mut p);
-                    p
-                })
-                .collect();
+        if old == new {
+            return false;
         }
-        let Some(key) = self.state.entry(server_id).map(|e| e.key()) else {
+        let Some(e) = self.state.entry(server_id) else {
             return false;
         };
+        let key = e.key();
+        let taken = e.tree.as_ref().is_some_and(|t| t.root.at(new).is_some());
+        let selected = self.state.selected == Some(server_id);
+        // The node this rename speaks of: the one whose name was taken in this burst, if there
+        // is one, and otherwise the one that is there.
+        let speaks_of = self
+            .displaced
+            .iter()
+            .position(|d| d.server_id == server_id && d.at == old)
+            .map(|i| self.displaced.remove(i))
+            .unwrap_or_else(|| self.held_at(server_id, &key, old));
+        if taken {
+            let d = self.held_at(server_id, &key, new);
+            self.displaced
+                .retain(|o| o.server_id != server_id || o.at != new);
+            self.displaced.push(d);
+        }
+        let to = |p: &str| oscq_core::ws::renamed(p, old, new).unwrap_or_else(|| p.to_owned());
+        if selected {
+            if speaks_of.selected.is_some() && self.view.selected_path == speaks_of.selected {
+                self.view.selected_path = speaks_of.selected.as_deref().map(to);
+            }
+            self.view
+                .text_buffers
+                .extend(speaks_of.text_buffers.into_iter().map(|(p, t)| (to(&p), t)));
+            self.view
+                .drag_open
+                .extend(speaks_of.drag_open.iter().map(|p| to(p)));
+        }
         let Some(pins) = self.config.pinned_paths.get_mut(&key) else {
             return false;
         };
         let mut any = false;
-        for p in pins.iter_mut() {
-            any |= moved(p);
+        for p in &speaks_of.pins {
+            // Unpinned since, it is not there to move.
+            if let Some(pin) = pins.iter_mut().find(|q| *q == p) {
+                *pin = to(p);
+                any = true;
+            }
         }
         any
+    }
+
+    /// What the window holds at and below `at`. The text being typed and the drags are taken
+    /// out of the view, whose tables have one place for each path; the rest is copied.
+    fn held_at(&mut self, server_id: ServerId, key: &str, at: &str) -> Displaced {
+        let within = |p: &str| oscq_core::ws::is_within(p, at);
+        let mut d = Displaced {
+            server_id,
+            at: at.to_owned(),
+            pins: self
+                .config
+                .pinned_paths
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|p| within(p))
+                .cloned()
+                .collect(),
+            selected: None,
+            text_buffers: Default::default(),
+            drag_open: Default::default(),
+        };
+        if self.state.selected == Some(server_id) {
+            d.selected = self.view.selected_path.clone().filter(|p| within(p));
+            d.text_buffers = self
+                .view
+                .text_buffers
+                .extract_if(|p, _| within(p))
+                .collect();
+            d.drag_open = self.view.drag_open.extract_if(|p| within(p)).collect();
+        }
+        d
+    }
+
+    /// Any other structure command, a tree or a subtree read since, or a change of the
+    /// connection ends a burst of renames: a node whose name was taken and that no rename has
+    /// spoken of since is gone, and its pin with it where the node that took the name has the
+    /// same one. Returns whether a pin went.
+    fn end_renames(&mut self, event: &Event) -> bool {
+        if self.displaced.is_empty() {
+            return false;
+        }
+        let (id, read) = match event {
+            Event::PathAdded { server_id, .. }
+            | Event::PathRemoved { server_id, .. }
+            | Event::TreeLoaded { server_id, .. }
+            | Event::TransportState { server_id, .. } => (*server_id, "/"),
+            Event::SubtreeLoaded {
+                server_id, path, ..
+            } => (*server_id, path.as_str()),
+            _ => return false,
+        };
+        let before = self.displaced.len();
+        self.displaced
+            .retain(|d| d.server_id != id || !oscq_core::ws::is_within(&d.at, read));
+        if self.displaced.len() == before {
+            return false;
+        }
+        let Some(pins) = self
+            .state
+            .entry(id)
+            .map(|e| e.key())
+            .and_then(|key| self.config.pinned_paths.get_mut(&key))
+        else {
+            return false;
+        };
+        let count = pins.len();
+        let mut seen = std::collections::HashSet::new();
+        pins.retain(|p| seen.insert(p.clone()));
+        pins.len() != count
     }
 
     fn flush_limiter(&mut self, ctx: &egui::Context) {
@@ -12090,6 +12195,181 @@ mod tests {
         );
         assert_eq!(selected_raw(t, Some("/tracks/3/id")), (id_body(3, 2), None));
         assert_eq!(h.app.config.pinned_paths[&key], ["/tracks/6/id"]);
+    }
+
+    /// A document of `n` tracks, each with a trigger `/tracks/<n>/fire`.
+    fn triggers(n: usize) -> String {
+        let tracks: Vec<String> = (1..=n)
+            .map(|i| {
+                format!(
+                    r#""{i}":{{"FULL_PATH":"/tracks/{i}","CONTENTS":{{"fire":{{"FULL_PATH":"/tracks/{i}/fire","TYPE":"I","ACCESS":2}}}}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"FULL_PATH":"/","CONTENTS":{{"tracks":{{"FULL_PATH":"/tracks","CONTENTS":{{{}}}}}}}}}"#,
+            tracks.join(",")
+        )
+    }
+
+    /// The renames LiveOSCQuery 0.1.0 sends for a track moved from `from` to `to`, in its order
+    /// (`restructure` of `app/server.py`): the tracks that go up from the last, then those that
+    /// go down from the first, with no name in between. Each names a node by its place before
+    /// the move, so that one goes to a name another still holds.
+    fn moved_track(from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut all = vec![(from, to)];
+        if from < to {
+            all.extend((from + 1..=to).map(|i| (i, i - 1)));
+        } else {
+            all.extend((to..from).map(|i| (i, i + 1)));
+        }
+        let (mut up, mut down): (Vec<_>, Vec<_>) = all.into_iter().partition(|(o, n)| n > o);
+        up.sort_by_key(|(o, _)| std::cmp::Reverse(*o));
+        down.sort_by_key(|(o, _)| *o);
+        up.extend(down);
+        up
+    }
+
+    /// A pinned row follows a track moved among the others, and what is clicked in it is sent to
+    /// the track's new address. Seen on LiveOSCQuery 0.1.0 on 2026-12-21: the row of a track
+    /// moved from 1 to 2 went on writing to `/live/tracks/1/mute`. The burst is taken in one
+    /// frame, then one command a frame, as a long one is.
+    #[test]
+    fn a_pinned_row_writes_to_the_track_moved_and_not_to_its_old_address() {
+        for (from, to) in [(1, 2), (2, 1), (1, 4), (4, 1), (2, 3)] {
+            for frame_each in [false, true] {
+                let what = format!("track {from} to {to}, a frame each: {frame_each}");
+                let mut h = harness();
+                let doc = triggers(4);
+                let id = controllable(&mut h, "127.0.0.1", 2345, "S", &doc);
+                let key = h.app.state.entry(id).unwrap().key();
+                h.app
+                    .config
+                    .pinned_paths
+                    .insert(key.clone(), vec![format!("/tracks/{from}/fire")]);
+                h.app.view.selected_path = Some(format!("/tracks/{from}/fire"));
+                h.frame(Vec::new());
+                h.sent();
+                for (old, new) in moved_track(from, to) {
+                    h.events
+                        .send(Event::PathRenamed {
+                            server_id: id,
+                            old: format!("/tracks/{old}"),
+                            new: format!("/tracks/{new}"),
+                        })
+                        .unwrap();
+                    if frame_each {
+                        h.frame(Vec::new());
+                    }
+                }
+                h.frame(Vec::new());
+                let moved = format!("/tracks/{to}/fire");
+                assert_eq!(h.app.config.pinned_paths[&key], [moved.as_str()], "{what}");
+                assert_eq!(
+                    h.app.view.selected_path.as_ref(),
+                    Some(&moved),
+                    "{what}: the selection"
+                );
+                // The PATH_CHANGED that ends the burst has the tracks read again.
+                h.events
+                    .send(Event::TreeLoaded {
+                        server_id: id,
+                        raw: Arc::from(doc.as_str()),
+                        report: parse_document(doc.as_bytes()).unwrap(),
+                    })
+                    .unwrap();
+                h.frame(Vec::new());
+                let out = h.frame(Vec::new());
+                h.sent();
+                click(&mut h, place(&out, "send"), egui::PointerButton::Primary);
+                let written: Vec<String> = h
+                    .sent()
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        Command::SendOsc { path, .. } => Some(path.as_str().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(written, [moved.as_str()], "{what}: written");
+                assert!(
+                    h.app.state.entry(id).unwrap().listening.contains(&moved),
+                    "{what}: listened to at its new address"
+                );
+            }
+        }
+    }
+
+    /// Every track pinned, each pin goes with its own track, and none is lost or doubled.
+    #[test]
+    fn every_pin_goes_with_its_own_track_when_one_is_moved() {
+        for (from, to) in [(1, 2), (1, 4), (4, 1), (3, 2)] {
+            let mut h = harness();
+            let id = controllable(&mut h, "127.0.0.1", 2345, "S", &triggers(4));
+            let key = h.app.state.entry(id).unwrap().key();
+            // Each pin told apart by a name of its own below its track.
+            let pins: Vec<String> = (1..=4).map(|i| format!("/tracks/{i}/was{i}")).collect();
+            h.app.config.pinned_paths.insert(key.clone(), pins);
+            let renames = moved_track(from, to);
+            for (old, new) in &renames {
+                h.events
+                    .send(Event::PathRenamed {
+                        server_id: id,
+                        old: format!("/tracks/{old}"),
+                        new: format!("/tracks/{new}"),
+                    })
+                    .unwrap();
+            }
+            h.frame(Vec::new());
+            let expected: Vec<String> = (1..=4)
+                .map(|i| {
+                    let now = renames.iter().find(|(o, _)| *o == i).map_or(i, |(_, n)| *n);
+                    format!("/tracks/{now}/was{i}")
+                })
+                .collect();
+            assert_eq!(
+                h.app.config.pinned_paths[&key], expected,
+                "track {from} to {to}"
+            );
+        }
+    }
+
+    /// A server that renames through a free name, or renames one node twice, says each rename of
+    /// the node where it then is: the pin follows step by step. A name taken in an earlier burst,
+    /// ended by another structure command, is not the one a later rename speaks of.
+    #[test]
+    fn a_pin_follows_renames_that_name_a_node_where_it_is() {
+        let mut h = harness();
+        let id = controllable(&mut h, "127.0.0.1", 2345, "S", &triggers(3));
+        let key = h.app.state.entry(id).unwrap().key();
+        h.app
+            .config
+            .pinned_paths
+            .insert(key.clone(), vec!["/tracks/1/fire".into()]);
+        let rename = |h: &mut Harness, old: &str, new: &str| {
+            h.events
+                .send(Event::PathRenamed {
+                    server_id: id,
+                    old: old.into(),
+                    new: new.into(),
+                })
+                .unwrap();
+        };
+        rename(&mut h, "/tracks/1", "/tracks/moving-0");
+        rename(&mut h, "/tracks/2", "/tracks/1");
+        rename(&mut h, "/tracks/moving-0", "/tracks/2");
+        h.frame(Vec::new());
+        assert_eq!(h.app.config.pinned_paths[&key], ["/tracks/2/fire"]);
+        // Onto a name still held, and the burst ends there: the node that held it is gone.
+        rename(&mut h, "/tracks/2", "/tracks/3");
+        h.events
+            .send(Event::PathRemoved {
+                server_id: id,
+                path: "/elsewhere".into(),
+            })
+            .unwrap();
+        rename(&mut h, "/tracks/3", "/tracks/7");
+        h.frame(Vec::new());
+        assert_eq!(h.app.config.pinned_paths[&key], ["/tracks/7/fire"]);
     }
 
     #[test]
