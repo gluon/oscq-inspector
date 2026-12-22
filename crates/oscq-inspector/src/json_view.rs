@@ -2,6 +2,7 @@
 //! without changing a single token.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::value::RawValue;
 
@@ -34,11 +35,18 @@ pub struct Line {
     pub tokens: Vec<(Token, String)>,
 }
 
-fn lex(raw: &str) -> Vec<(Token, &str)> {
+/// Tokens between two looks at whether the layout is still wanted.
+const LOOK_EVERY: usize = 4096;
+
+/// The tokens of `raw`, `None` once `stop` is set.
+fn lex<'a>(raw: &'a str, stop: &AtomicBool) -> Option<Vec<(Token, &'a str)>> {
     let bytes = raw.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() % LOOK_EVERY == 0 && stop.load(Ordering::Relaxed) {
+            return None;
+        }
         let b = bytes[i];
         match b {
             b' ' | b'\t' | b'\n' | b'\r' => i += 1,
@@ -97,13 +105,14 @@ fn lex(raw: &str) -> Vec<(Token, &str)> {
             out[k].0 = Token::Key;
         }
     }
-    out
+    Some(out)
 }
 
 /// Re-indents `raw` two spaces per level. Only whitespace between tokens changes: the tokens,
-/// their order and duplicates are exactly those received.
-pub fn pretty(raw: &str) -> Vec<Line> {
-    let tokens = lex(raw);
+/// their order and duplicates are exactly those received. A large document takes seconds: never
+/// on the UI thread (CLAUDE.md law 6). `None` once `stop` is set, the text no longer wanted.
+pub fn pretty_unless(raw: &str, stop: &AtomicBool) -> Option<Vec<Line>> {
+    let tokens = lex(raw, stop)?;
     let mut lines = Vec::new();
     let mut line = Line {
         indent: 0,
@@ -125,6 +134,9 @@ pub fn pretty(raw: &str) -> Vec<Line> {
         }
     };
     while k < tokens.len() {
+        if k % LOOK_EVERY == 0 && stop.load(Ordering::Relaxed) {
+            return None;
+        }
         let (kind, text) = tokens[k];
         match text {
             "{" | "[" => {
@@ -154,7 +166,13 @@ pub fn pretty(raw: &str) -> Vec<Line> {
         k += 1;
     }
     flush(&mut line, &mut lines, 0);
-    lines
+    Some(lines)
+}
+
+/// [`pretty_unless`] nothing stops, for the tests.
+#[cfg(test)]
+pub fn pretty(raw: &str) -> Vec<Line> {
+    pretty_unless(raw, &AtomicBool::new(false)).unwrap()
 }
 
 #[cfg(test)]
@@ -164,7 +182,13 @@ mod tests {
     const DOC: &str = r#"{"FULL_PATH":"/","CONTENTS":{"a b":{"FULL_PATH":"/a b","VALUE":[1.0,  -2e3],"X":{},"CONTENTS":{"c":{"FULL_PATH":"/a b/c","TYPE":"s","VALUE":["q\"}{]"]}}}},"E":[]}"#;
 
     fn squash(s: &str) -> String {
-        lex(s).into_iter().map(|t| t.1).collect()
+        let tokens = lex(s, &AtomicBool::new(false)).unwrap();
+        tokens.into_iter().map(|t| t.1).collect()
+    }
+
+    #[test]
+    fn a_layout_no_longer_wanted_stops() {
+        assert_eq!(pretty_unless(DOC, &AtomicBool::new(true)), None);
     }
 
     #[test]

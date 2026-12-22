@@ -374,7 +374,7 @@ Sending policy: continuous widgets send while dragging, rate limited to one mess
 
 ### 9.4 JSON tab
 
-The raw document for the currently selected subtree, syntax coloured, with a copy button; the document is saved to a file from the File menu (9.11). This is a debugging tool for people implementing servers, so it shows exactly what arrived, not a re-serialisation of the parsed model.
+The raw document for the currently selected subtree, syntax coloured, with a copy button; the document is saved to a file from the File menu (9.11). This is a debugging tool for people implementing servers, so it shows exactly what arrived, not a re-serialisation of the parsed model. The text is laid out off the UI thread (6.2): until it is ready the tab says so, and never shows the text of another node in its place.
 
 ### 9.5 Traffic tab
 

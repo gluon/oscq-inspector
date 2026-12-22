@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::text::LayoutJob;
@@ -257,12 +258,116 @@ struct HiddenCache {
     paths: HashSet<String>,
 }
 
-#[derive(Default)]
-struct JsonCache {
-    key: Option<(ServerId, u64, Option<String>)>,
+/// The text the JSON tab shows: its server, the version of the tree, the node selected.
+type JsonKey = (ServerId, u64, Option<String>);
+
+/// A text laid out for the JSON tab.
+struct JsonDoc {
     exact: String,
     lines: Vec<Line>,
     note: Option<String>,
+}
+
+/// A text being laid out on the runtime. Dropped, it stops.
+struct JsonJob {
+    key: JsonKey,
+    stop: Arc<AtomicBool>,
+    /// The text, or closed without one: stopped, or failed.
+    done: flume::Receiver<JsonDoc>,
+}
+
+impl Drop for JsonJob {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl JsonJob {
+    fn start(
+        ctx: &egui::Context,
+        io: &tokio::runtime::Handle,
+        key: JsonKey,
+        source: JsonSource,
+    ) -> Self {
+        /// Closes the channel, then wakes the window, a panic of the layout included.
+        struct Finish(Option<flume::Sender<JsonDoc>>, egui::Context);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0 = None;
+                self.1.request_repaint();
+            }
+        }
+        let (tx, done) = flume::bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let finish = Finish(Some(tx), ctx.clone());
+        io.spawn_blocking(move || {
+            let (exact, note) = source.read();
+            let Some(lines) = json_view::pretty_unless(&exact, &stopped) else {
+                return;
+            };
+            if let Some(tx) = &finish.0 {
+                let _ = tx.send(JsonDoc { exact, lines, note });
+            }
+        });
+        Self { key, stop, done }
+    }
+}
+
+/// What the JSON tab shows, laid out on the runtime: a large document takes seconds, to lay out
+/// and to free alike, and the UI thread does neither (CLAUDE.md law 6).
+#[derive(Default)]
+struct JsonCache {
+    /// `None` for a text that could not be laid out.
+    shown: Option<(JsonKey, Option<JsonDoc>)>,
+    /// One at a time: another text wanted meanwhile stops it, and starts once it has.
+    job: Option<JsonJob>,
+}
+
+impl JsonCache {
+    /// Brings the text towards the one of `key`, `source` saying where it is read. What is shown
+    /// is always of the node selected; it may be of an older version of the tree while the new
+    /// one is laid out.
+    fn follow(
+        &mut self,
+        ctx: &egui::Context,
+        io: &tokio::runtime::Handle,
+        key: &JsonKey,
+        source: impl FnOnce() -> JsonSource,
+    ) {
+        let same_node = |k: &JsonKey| (k.0, &k.2) == (key.0, &key.2);
+        let mut let_go = Vec::new();
+        if let Some(job) = &self.job {
+            match job.done.try_recv() {
+                Err(flume::TryRecvError::Empty) => {
+                    if !same_node(&job.key) {
+                        job.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(doc) if same_node(&job.key) => {
+                    let_go.extend(self.shown.replace((job.key.clone(), Some(doc))));
+                    self.job = None;
+                }
+                Ok(doc) => {
+                    let_go.push((job.key.clone(), Some(doc)));
+                    self.job = None;
+                }
+                Err(flume::TryRecvError::Disconnected) => {
+                    if !job.stop.load(Ordering::Relaxed) {
+                        let_go.extend(self.shown.replace((job.key.clone(), None)));
+                    }
+                    self.job = None;
+                }
+            }
+        }
+        let_go.extend(self.shown.take_if(|(k, _)| !same_node(k)));
+        if self.job.is_none() && self.shown.as_ref().is_none_or(|(k, _)| k != key) {
+            self.job = Some(JsonJob::start(ctx, io, key.clone(), source()));
+        }
+        if let_go.iter().any(|(_, doc)| doc.is_some()) {
+            io.spawn_blocking(move || drop(let_go));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2700,7 +2805,7 @@ impl InspectorApp {
                     actions,
                 )
             }
-            Tab::Json => json_tab(ui, entry, &mut self.view, actions),
+            Tab::Json => json_tab(ui, entry, &mut self.view, &self.backend.io, actions),
             Tab::Traffic => {
                 let started = self.started;
                 if let Some(e) = self.state.entry_mut(id) {
@@ -4776,18 +4881,20 @@ fn edit_widget(
 
 // -------------------------------------------------------------------- JSON tab
 
-fn json_tab(ui: &mut egui::Ui, entry: &ServerEntry, view: &mut View, actions: &mut Vec<Action>) {
+fn json_tab(
+    ui: &mut egui::Ui,
+    entry: &ServerEntry,
+    view: &mut View,
+    io: &tokio::runtime::Handle,
+    actions: &mut Vec<Action>,
+) {
     let Some(t) = entry.tree.as_ref() else {
         return;
     };
     let key = (entry.server.id, t.version, view.selected_path.clone());
-    if view.json.key.as_ref() != Some(&key) {
-        let (exact, note) = selected_raw(t, view.selected_path.as_deref());
-        view.json.lines = json_view::pretty(&exact);
-        view.json.exact = exact;
-        view.json.note = note;
-        view.json.key = Some(key);
-    }
+    view.json
+        .follow(ui.ctx(), io, &key, || json_source(t, key.2.as_deref()));
+    let doc = view.json.shown.as_ref().and_then(|(_, doc)| doc.as_ref());
     // PRD 9.1 holds for a toolbar a tab draws for itself: down to the 640 px minimum no control
     // of it leaves the screen. The button keeps its room, and the line that says what is shown
     // takes what is left and is cut rather than pushing it off. Saving to a file is the File
@@ -4798,10 +4905,13 @@ fn json_tab(ui: &mut egui::Ui, entry: &ServerEntry, view: &mut View, actions: &m
         // What the button needs, kept back from the line before the text is given its room.
         let buttons = style::CONTROL_H + gap;
         let room = (ui.max_rect().right() - ui.cursor().min.x - buttons).max(8.0 * GRID);
-        let said = match &view.selected_path {
+        let mut said = match &view.selected_path {
             Some(p) => format!("Subtree at {p}, as received"),
             None => "Whole document, as received".to_owned(),
         };
+        if doc.is_some() && view.json.job.is_some() {
+            said.push_str(", a newer text being laid out");
+        }
         ui.add_sized(
             egui::vec2(room, style::CONTROL_H),
             egui::Label::new(said.clone())
@@ -4809,19 +4919,32 @@ fn json_tab(ui: &mut egui::Ui, entry: &ServerEntry, view: &mut View, actions: &m
                 .halign(egui::Align::LEFT),
         )
         .on_hover_text(said);
-        if glyph::icon_button(ui, glyph::Icon::Copy, "json_copy")
-            .on_hover_text("Copy the document to the clipboard")
-            .clicked()
+        let copy = ui
+            .add_enabled_ui(doc.is_some(), |ui| {
+                glyph::icon_button(ui, glyph::Icon::Copy, "json_copy")
+            })
+            .inner
+            .on_hover_text("Copy the document to the clipboard");
+        if let Some(doc) = doc
+            && copy.clicked()
         {
-            actions.push(Action::Copy(view.json.exact.clone()));
+            actions.push(Action::Copy(doc.exact.clone()));
         }
     });
-    if let Some(n) = &view.json.note {
+    let Some(doc) = doc else {
+        ui.weak(if view.json.job.is_some() {
+            "Laying out the text"
+        } else {
+            "The text could not be laid out"
+        });
+        return;
+    };
+    if let Some(n) = &doc.note {
         ui.weak(n);
     }
     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
     let dark = ui.visuals().dark_mode;
-    let lines = &view.json.lines;
+    let lines = &doc.lines;
     egui::ScrollArea::both()
         .auto_shrink(false)
         .show_rows(ui, row_h, lines.len(), |ui, range| {
@@ -4836,19 +4959,45 @@ fn received_note(received: &str, now: &str) -> String {
     format!("received as {received}, renamed {now} since; its FULL_PATH is the one received")
 }
 
+/// Where the exact received text of a selection is read.
+struct JsonSource {
+    raw: Arc<str>,
+    /// The names that lead to the node in `raw`; `None` for the whole of it.
+    names: Option<Vec<String>>,
+    note: Option<String>,
+}
+
+impl JsonSource {
+    /// The text and the note above it. It reads through the whole body: never on the UI thread.
+    fn read(self) -> (String, Option<String>) {
+        let Some(names) = &self.names else {
+            return (self.raw.to_string(), self.note);
+        };
+        match json_view::raw_subtree(&self.raw, names) {
+            Some(s) => (s.to_owned(), self.note),
+            None => (
+                self.raw.to_string(),
+                Some("subtree not found in the received text, whole body shown".into()),
+            ),
+        }
+    }
+}
+
 /// The exact received text for the selection: from the nearest subtree fetched on its own, or
 /// from the root document. A node the server renamed since that body arrived is in it under
 /// the path it had then: it is looked up there, and the note says so, its `FULL_PATH` in the
 /// text being the one received.
-fn selected_raw(t: &crate::state::TreeState, selected: Option<&str>) -> (String, Option<String>) {
+fn json_source(t: &crate::state::TreeState, selected: Option<&str>) -> JsonSource {
+    let whole = |note: Option<String>| JsonSource {
+        raw: t.raw.clone(),
+        names: None,
+        note,
+    };
     let Some(sel) = selected else {
-        return (t.raw.to_string(), None);
+        return whole(None);
     };
     let Some(index) = tree::find(&t.root, sel) else {
-        return (
-            t.raw.to_string(),
-            Some("selection not found, whole document shown".into()),
-        );
+        return whole(Some("selection not found, whole document shown".into()));
     };
     let names = tree::names_at(&t.root, &index).unwrap_or_default();
     // Walk from the selection up to the root, looking for a subtree body fetched on its own.
@@ -4886,15 +5035,13 @@ fn selected_raw(t: &crate::state::TreeState, selected: Option<&str>) -> (String,
                 .collect()
         };
         let note = (received != sel).then(|| received_note(&received, sel));
-        return match json_view::raw_subtree(&raw, &names) {
-            Some(s) => (s.to_owned(), note),
-            None => (
-                raw.to_string(),
-                Some("subtree not found in the received text, whole body shown".into()),
-            ),
+        return JsonSource {
+            raw,
+            names: Some(names),
+            note,
         };
     }
-    (t.raw.to_string(), None)
+    whole(None)
 }
 
 fn json_line(line: &Line, dark: bool) -> LayoutJob {
@@ -10808,9 +10955,16 @@ mod tests {
         assert_eq!(frames, 5, "one frame per poll interval and no more");
         assert_eq!(readings, 10, "each frame reads the two servers");
 
-        // Another tab: the timer stops.
+        // Another tab: the timer stops. The JSON tab's text is laid out apart and asks for a
+        // frame once it is ready: the frames are counted from there.
         h.app.view.tab = Tab::Json;
-        h.frame_at(now, Vec::new());
+        let end = Instant::now() + Duration::from_secs(10);
+        while idle_delay(&h.frame_at(now, Vec::new())) != Duration::MAX
+            || h.app.view.json.job.is_some()
+        {
+            assert!(Instant::now() < end, "the JSON tab never came to rest");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         h.sent();
         for later in [1.0, 2.0, 4.0, 600.0] {
             let out = h.frame_at(now + later, Vec::new());
@@ -12133,6 +12287,13 @@ mod tests {
         }
     }
 
+    fn selected_raw(
+        t: &crate::state::TreeState,
+        selected: Option<&str>,
+    ) -> (String, Option<String>) {
+        json_source(t, selected).read()
+    }
+
     #[test]
     fn json_selection_is_the_exact_received_subtree() {
         let raw =
@@ -12147,6 +12308,136 @@ mod tests {
             selected_raw(&t, Some("/a")).0,
             r#"{"FULL_PATH":"/a","VALUE":[1.0],"TYPE":"f"}"#
         );
+    }
+
+    /// Runs frames until the window shows a text `shown` accepts, and gives the longest frame.
+    fn longest_frame_until(h: &mut Harness, shown: impl Fn(&str) -> bool) -> Duration {
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut longest = Duration::ZERO;
+        loop {
+            let t = Instant::now();
+            let out = h.frame(Vec::new());
+            longest = longest.max(t.elapsed());
+            if shown_texts(&out).iter().any(|(t, _, _)| shown(t.trim())) {
+                return longest;
+            }
+            assert!(Instant::now() < end, "the text never came");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// CLAUDE.md law 6: the JSON tab opened on a large document does not hold the window while
+    /// the text is laid out, nor when that text is let go for another. The bound is a part of
+    /// what the layout takes here and now, so that it holds on a slow machine as on a fast one.
+    #[test]
+    fn the_json_tab_does_not_hold_the_window_on_a_large_document() {
+        let doc = crate::synthetic::large_document(200_000);
+        let mut h = harness();
+        connected(&mut h, &doc);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let t = Instant::now();
+        let lines = json_view::pretty(&doc);
+        let layout = t.elapsed();
+        drop(lines);
+        let bound = layout / 5;
+
+        h.app.view.tab = Tab::Json;
+        let opened = longest_frame_until(&mut h, |t| t == r#""FULL_PATH": "/","#);
+        println!("layout {layout:?}, longest frame while it opens {opened:?}");
+        assert!(
+            opened < bound,
+            "a frame of {opened:?} to open a text laid out in {layout:?}"
+        );
+
+        h.app.view.selected_path = Some("/g0/p0".into());
+        let left = longest_frame_until(&mut h, |t| t == r#""FULL_PATH": "/g0/p0","#);
+        println!("longest frame while another text replaces it {left:?}");
+        assert!(
+            left < bound,
+            "a frame of {left:?} to leave a text laid out in {layout:?}"
+        );
+    }
+
+    /// While a text is laid out the JSON tab says so and shows none of another node, under a
+    /// name that is not its own; a newer body of the same node leaves the text there until its
+    /// own is ready, and the line above says so. The runtime's one thread is held by the test.
+    #[test]
+    fn the_json_tab_says_that_a_text_is_being_laid_out() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let hold = || {
+            let (go, gate) = flume::bounded::<()>(1);
+            rt.handle().spawn_blocking(move || gate.recv());
+            go
+        };
+        let body = |b: u8| {
+            format!(
+                r#"{{"FULL_PATH":"/","CONTENTS":{{"a":{{"FULL_PATH":"/a","TYPE":"i","VALUE":[1]}},"b":{{"FULL_PATH":"/b","TYPE":"i","VALUE":[{b}]}}}}}}"#
+            )
+        };
+        let load = |h: &mut Harness, id, raw: &str| {
+            h.events
+                .send(Event::TreeLoaded {
+                    server_id: id,
+                    raw: Arc::from(raw),
+                    report: parse_document(raw.as_bytes()).unwrap(),
+                })
+                .unwrap();
+        };
+        // The texts of the centre: the header, and the lines of the document.
+        let texts = |h: &mut Harness| -> Vec<String> {
+            let out = h.frame(Vec::new());
+            let shown = centre_texts(h, &out);
+            shown
+                .into_iter()
+                .map(|(t, _)| t.trim().to_owned())
+                .collect()
+        };
+        let has = |texts: &[String], t: &str| texts.iter().any(|x| x == t);
+        let (a, b) = (r#""FULL_PATH": "/a","#, r#""FULL_PATH": "/b","#);
+        let mut h = harness();
+        h.app.backend.io = rt.handle().clone();
+        let id = connected(&mut h, &body(2));
+        h.app.view.tab = Tab::Json;
+        h.app.view.selected_path = Some("/a".into());
+        longest_frame_until(&mut h, |t| t == a);
+
+        let go = hold();
+        h.app.view.selected_path = Some("/b".into());
+        for _ in 0..3 {
+            let t = texts(&mut h);
+            assert!(has(&t, "Laying out the text"), "{t:?}");
+            assert!(!has(&t, a) && !has(&t, b), "{t:?}");
+        }
+        go.send(()).unwrap();
+        longest_frame_until(&mut h, |t| t == b);
+        assert!(has(&texts(&mut h), "2"), "the value of the first body");
+
+        let go = hold();
+        load(&mut h, id, &body(3));
+        h.frame(Vec::new());
+        let t = texts(&mut h);
+        assert!(
+            has(
+                &t,
+                "Subtree at /b, as received, a newer text being laid out"
+            ),
+            "{t:?}"
+        );
+        assert!(has(&t, "2") && !has(&t, "3"), "{t:?}");
+        go.send(()).unwrap();
+        longest_frame_until(&mut h, |t| t == "3");
+        let t = texts(&mut h);
+        assert!(
+            has(&t, "Subtree at /b, as received") && !has(&t, "2"),
+            "{t:?}"
+        );
+        // At rest again, nothing asks for a frame.
+        assert!(h.app.view.json.job.is_none());
     }
 
     /// A server's renames move what the window holds of a node: the selection, and the pin,
