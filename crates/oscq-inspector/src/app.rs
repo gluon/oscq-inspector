@@ -364,6 +364,17 @@ struct Displaced {
     drag_open: std::collections::HashSet<String>,
 }
 
+/// The network service of the application: under its own name, for the servers that take one
+/// (PRD 7.6), reading trees up to the size `config` sets.
+fn network_service(
+    runtime: &tokio::runtime::Handle,
+    events: flume::Sender<Event>,
+    notify: oscq_core::Notify,
+    config: &Config,
+) -> flume::Sender<Command> {
+    oscq_core::service::spawn_configured(runtime, events, notify, APP_NAME, config.http())
+}
+
 pub struct InspectorApp {
     state: AppState,
     backend: Backend,
@@ -408,13 +419,8 @@ impl InspectorApp {
         let (events_tx, events_rx) = flume::unbounded();
         let repaint = ctx.clone();
         let notify: oscq_core::Notify = Arc::new(move || repaint.request_repaint());
-        // Under its own name, for the servers that take one (PRD 7.6).
-        let commands = oscq_core::service::spawn_named(
-            runtime.handle(),
-            events_tx.clone(),
-            notify.clone(),
-            APP_NAME,
-        );
+        let commands =
+            network_service(runtime.handle(), events_tx.clone(), notify.clone(), &config);
         let mut discovery = MdnsSdDiscovery::default();
         let mut startup_error = config_warning;
         match discovery.start() {
@@ -11382,8 +11388,7 @@ mod tests {
             .build()
             .unwrap();
         let (ev_tx, ev_rx) = flume::unbounded();
-        let commands =
-            oscq_core::service::spawn_named(rt.handle(), ev_tx, Arc::new(|| {}), APP_NAME);
+        let commands = network_service(rt.handle(), ev_tx, Arc::new(|| {}), &config);
         let ctx = egui::Context::default();
         let app = InspectorApp::with_backend(
             &ctx,
@@ -11403,6 +11408,48 @@ mod tests {
             _rt: rt,
             size: egui::vec2(1100.0, 700.0),
         }
+    }
+
+    /// `max_tree_bytes` of the config reaches the reading of a server: a tree above it is refused
+    /// and the window says the limit, one below it is read. Real service, synthetic server.
+    #[test]
+    fn the_largest_tree_the_config_sets_is_the_one_applied() {
+        use crate::synthetic::{SyntheticServer, borrowed, large_routes};
+        let srv = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let routes = large_routes(200, 9);
+        let server = srv
+            .block_on(SyntheticServer::start_ws("127.0.0.1:0", borrowed(&routes)))
+            .unwrap();
+        let key = format!("127.0.0.1:{}", server.addr.port());
+        let launch = |max_tree_bytes: u64| {
+            let mut h = named_service_harness(Config {
+                manual_entries: vec![key.clone()],
+                last_selected: Some(key.clone()),
+                max_tree_bytes,
+                ..Config::default()
+            });
+            h.app.startup(&h.ctx.clone(), "connect-all");
+            h
+        };
+        let mut refused = launch(2000);
+        wait_for(&mut refused, "an answer to the tree", |a| {
+            a.state
+                .selected_entry()
+                .is_some_and(|e| e.tree.is_some() || e.last_error.is_some())
+        });
+        let e = refused.app.state.selected_entry().unwrap();
+        assert!(e.tree.is_none(), "a tree above the limit was read");
+        let said = &e.last_error.as_ref().unwrap().message;
+        assert!(said.ends_with("is larger than 2000 bytes"), "{said}");
+
+        let mut read = launch(0);
+        wait_for(&mut read, "the tree, under the default limit", |a| {
+            a.state.selected_entry().is_some_and(|e| e.tree.is_some())
+        });
     }
 
     // ------------------------------------------------------------ failures in the log

@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
-use crate::client::{AttributeReply, ClientError, Document, OscQueryClient};
+use crate::client::{AttributeReply, ClientConfig, ClientError, Document, OscQueryClient};
 use crate::document::{Diagnostic, ParseReport};
 use crate::host_info::{HostInfo, OscDestination, SendBlocked};
 use crate::osc::{OscUdpSender, coerce_args, encode_message};
@@ -345,6 +345,8 @@ struct Shared {
     notify: Notify,
     /// The name sent with `CLIENT_NAME` to the servers that declare it; `None` sends none.
     client_name: Option<Arc<str>>,
+    /// How every server is read over HTTP.
+    http: ClientConfig,
     /// What the log knows of each server: its address, and the last `?PEERS` failure logged.
     /// A lock of its own, taken only to log, never while another is held.
     log: Arc<Mutex<HashMap<ServerId, LogEntry>>>,
@@ -710,7 +712,7 @@ pub fn spawn(
     events: flume::Sender<Event>,
     notify: Notify,
 ) -> flume::Sender<Command> {
-    start(runtime, events, notify, None)
+    start(runtime, events, notify, None, ClientConfig::default())
 }
 
 /// [`spawn`], naming this client: `client_name` is sent with `CLIENT_NAME` on every WebSocket
@@ -722,7 +724,24 @@ pub fn spawn_named(
     notify: Notify,
     client_name: &str,
 ) -> flume::Sender<Command> {
-    start(runtime, events, notify, Some(Arc::from(client_name)))
+    spawn_configured(
+        runtime,
+        events,
+        notify,
+        client_name,
+        ClientConfig::default(),
+    )
+}
+
+/// [`spawn_named`], reading every server over HTTP as `http` says, its size limit included.
+pub fn spawn_configured(
+    runtime: &tokio::runtime::Handle,
+    events: flume::Sender<Event>,
+    notify: Notify,
+    client_name: &str,
+    http: ClientConfig,
+) -> flume::Sender<Command> {
+    start(runtime, events, notify, Some(Arc::from(client_name)), http)
 }
 
 fn start(
@@ -730,6 +749,7 @@ fn start(
     events: flume::Sender<Event>,
     notify: Notify,
     client_name: Option<Arc<str>>,
+    http: ClientConfig,
 ) -> flume::Sender<Command> {
     let (tx, rx) = flume::unbounded();
     let shared = Shared {
@@ -739,6 +759,7 @@ fn start(
         events,
         notify,
         client_name,
+        http,
         log: Arc::new(Mutex::new(HashMap::new())),
     };
     runtime.spawn(run(rx, shared));
@@ -764,7 +785,7 @@ async fn run(rx: flume::Receiver<Command>, shared: Shared) {
                         },
                     );
                 }
-                let client = match OscQueryClient::new(http_base) {
+                let client = match OscQueryClient::with_config(http_base, shared.http.clone()) {
                     Ok(c) => c,
                     Err(e) => {
                         shared.error(server_id, Operation::Connect, None, e.to_string());

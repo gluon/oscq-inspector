@@ -12,8 +12,13 @@ use crate::document::{Diagnostic, DocumentError, ParseReport, parse_document, pa
 use crate::host_info::HostInfo;
 use crate::peers::{MAX_PEERS_BODY, Peers, PeersError};
 
-/// Response bodies above this size are refused.
-pub const DEFAULT_MAX_BODY: usize = 64 * 1024 * 1024;
+/// A document above this size is refused, unless [`ClientConfig::max_body`] says otherwise. The
+/// default of libossia's client.
+pub const DEFAULT_MAX_BODY: usize = 1024 * 1024 * 1024;
+
+/// The reply to a query, `HOST_INFO` or one attribute of one node, is refused above this size
+/// whatever [`ClientConfig::max_body`] allows a document: neither grows with the tree.
+pub const MAX_QUERY_BODY: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -24,6 +29,7 @@ pub struct ClientConfig {
     /// How long a server may take to start answering with a document, a node and everything
     /// below it: some build the whole of it before they send its first byte.
     pub document_timeout: Duration,
+    /// The largest document read, in bytes. A smaller one bounds the replies to queries too.
     pub max_body: usize,
     /// Names resolved to these addresses, tried in this order, instead of by the system resolver.
     /// Empty in use; a test sets it to stand for a resolver that answers IPv6 first.
@@ -306,9 +312,10 @@ impl OscQueryClient {
         })
     }
 
-    /// GET with status and size checks. Returns the status, 200 or 204, and the body.
+    /// GET of a query, with status and size checks. Returns the status, 200 or 204, and the body.
     async fn get(&self, url: &Url) -> Result<(StatusCode, Vec<u8>), ClientError> {
-        self.get_within(url, self.config.max_body, self.config.silence_timeout)
+        let limit = self.config.max_body.min(MAX_QUERY_BODY);
+        self.get_within(url, limit, self.config.silence_timeout)
             .await
     }
 

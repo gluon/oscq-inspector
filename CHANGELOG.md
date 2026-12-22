@@ -4,6 +4,14 @@ Every published version of OSCQuery Inspector, formerly void-oscq and published 
 
 ## [Unreleased]
 
+### Added
+
+- **`max_tree_bytes`** in the settings file, the largest tree read from a server, in bytes: 1073741824 by default, 1 GiB, which 0 also means. Read at launch.
+
+### Changed
+
+- **A tree is read up to 1 GiB**, where every body above 64 MiB was refused: the tree of 268.8 MB of a real Live set, served by LiveOSCQuery, was. It is the default of libossia's client. The reply to a query, `HOST_INFO` or one attribute, keeps the limit of 64 MiB, and the peers theirs of 4 MiB.
+
 ### Fixed
 
 - **A large tree is no longer given up on while it is being read.** A request had 10 s for the whole of it, body included, so a tree that takes longer to serve never loaded, on Retry either. What is counted now is the server's silence: 10 s between two pieces of a body, and 10 s before the answer to a query. A document, a node and everything below it, has 60 s to start arriving, because some servers build the whole of it before they send its first byte; LiveOSCQuery is one. A server that accepts the connection and never answers is therefore reported after 60 s on its tree, where it was after 10 s; one that cannot be reached is still reported after 3 s.
@@ -11,7 +19,7 @@ Every published version of OSCQuery Inspector, formerly void-oscq and published 
 
 ### Known limits
 
-- **A body above 64 MiB is still refused**, whatever the time it takes: the tree of 268.8 MB on which the first of these was seen does not load, and says so.
+- **A very large tree has a price.** Tried without a screen on a synthetic tree the shape of the one above, 1 353 546 methods in 277.9 MB: it opens, and the frame that receives it holds the window for most of a second. The JSON tab lays out the whole text of the selected node on the window's thread: opened on the root of that tree it held the window for several seconds. Select a node below the root first. The process, synthetic server included, peaked at about 8 GB of memory.
 - **Between such a move and the reading that follows it, the tree is not right.** The window reads the parent again after a rename onto a name still held. Until that arrives, the moved nodes show at their old places or as absent.
 
 ## [0.7.1] - 2026-12-11

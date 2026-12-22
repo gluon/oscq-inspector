@@ -1,7 +1,7 @@
 //! The single config file (PRD 9.7): window geometry, manual entries, last selected server,
 //! theme preference, pinned paths, the OSC ports the user set, the preset slots, whether the tree
-//! shows writable nodes only, whether the preset section is open, the peers poll interval, and
-//! the positions of the map's nodes set by hand. Nothing else.
+//! shows writable nodes only, whether the preset section is open, the peers poll interval,
+//! the positions of the map's nodes set by hand, and the largest tree read. Nothing else.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,9 @@ pub struct Config {
     /// The positions of the map's nodes set by hand, the one moved least recently first, at most
     /// [`MAP_POSITIONS_MAX`]. Only nodes whose identity outlives a connection (`map::Node::kept`).
     pub map_positions: Vec<MapPosition>,
+    /// The largest tree read from a server, in bytes; 0 is the default, 1 GiB. Read through
+    /// [`Config::http`].
+    pub max_tree_bytes: u64,
 }
 
 impl Default for Config {
@@ -86,6 +89,7 @@ impl Default for Config {
             presets_open: false,
             peers_poll_ms: PEERS_POLL_DEFAULT_MS,
             map_positions: Vec::new(),
+            max_tree_bytes: oscq_core::DEFAULT_MAX_BODY as u64,
         }
     }
 }
@@ -97,6 +101,15 @@ impl Config {
             self.peers_poll_ms
                 .clamp(PEERS_POLL_MIN_MS, PEERS_POLL_MAX_MS),
         )
+    }
+
+    /// How servers are read over HTTP: [`Config::max_tree_bytes`] is the largest document.
+    pub fn http(&self) -> oscq_core::ClientConfig {
+        let mut http = oscq_core::ClientConfig::default();
+        if self.max_tree_bytes != 0 {
+            http.max_body = usize::try_from(self.max_tree_bytes).unwrap_or(usize::MAX);
+        }
+        http
     }
 
     /// The position set by hand for the map's node `node`, as a fraction of the map's frame.
@@ -563,6 +576,25 @@ mod tests {
             };
             assert_eq!(c.peers_poll(), Duration::from_millis(got), "{asked}");
         }
+    }
+
+    /// The largest tree read is 1 GiB unless the config says otherwise, a config written before
+    /// the field existed included, and 0 is that default again, as in libossia.
+    #[test]
+    fn the_largest_tree_read_is_1_gib_unless_the_config_says_otherwise() {
+        let of = |json: &str| serde_json::from_str::<Config>(json).unwrap();
+        assert_eq!(Config::default().max_tree_bytes, 1_073_741_824);
+        for (json, bytes) in [
+            (r#"{"theme":"Dark"}"#, 1_073_741_824),
+            (r#"{"max_tree_bytes":0}"#, 1_073_741_824),
+            (r#"{"max_tree_bytes":1000}"#, 1000),
+            (r#"{"max_tree_bytes":2147483648}"#, 2_147_483_648),
+        ] {
+            assert_eq!(of(json).http().max_body, bytes, "{json}");
+        }
+        let set = of(r#"{"max_tree_bytes":1000}"#);
+        let saved: Config = serde_json::from_slice(&set.to_bytes()).unwrap();
+        assert_eq!(saved.max_tree_bytes, 1000, "kept in the config");
     }
 
     #[test]

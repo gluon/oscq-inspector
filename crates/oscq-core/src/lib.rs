@@ -14,7 +14,9 @@ pub mod service;
 pub mod types;
 pub mod ws;
 
-pub use client::{AttributeReply, ClientConfig, ClientError, Document, OscQueryClient};
+pub use client::{
+    AttributeReply, ClientConfig, ClientError, DEFAULT_MAX_BODY, Document, OscQueryClient,
+};
 pub use document::{Diagnostic, DiagnosticKind, DocumentError, ParseReport, parse_document};
 pub use host_info::{HostInfo, OscDestination, OscTransport, PortSource, SendBlocked};
 pub use model::{Access, ArgEntry, ClipMode, Node, PerArg, Range, Renamed};

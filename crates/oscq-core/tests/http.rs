@@ -424,6 +424,60 @@ async fn body_size_cap() {
     ));
 }
 
+/// The size of the tree LiveOSCQuery served from a real Live set on 2026-12-21, in bytes.
+const LIVE_SET_BODY: usize = 268_832_046;
+
+/// A tree of exactly `len` bytes: one method whose description fills what the rest leaves. The
+/// size is what is under test, not the number of nodes.
+fn document_of(len: usize) -> Vec<u8> {
+    let head = r#"{"FULL_PATH":"/","CONTENTS":{"a":{"FULL_PATH":"/a","TYPE":"f","DESCRIPTION":""#;
+    let tail = r#""}}}"#;
+    let mut body = Vec::with_capacity(len);
+    body.extend_from_slice(head.as_bytes());
+    body.resize(len - tail.len(), b'x');
+    body.extend_from_slice(tail.as_bytes());
+    assert_eq!(body.len(), len);
+    body
+}
+
+/// A client as the application makes it reads a tree of the size a real Live set gave.
+#[tokio::test]
+async fn a_tree_the_size_of_a_real_live_set_is_read() {
+    let server = SyntheticServer::start(
+        "127.0.0.1:0",
+        vec![("/", Reply::json(document_of(LIVE_SET_BODY)))],
+    )
+    .await
+    .unwrap();
+    // Not `unwrap`, nor the document in a message: either would print the body.
+    match client(&server).fetch_tree("/").await {
+        Ok(doc) => {
+            assert_eq!(doc.raw.len(), LIVE_SET_BODY);
+            assert_eq!(doc.report.root.count(), 2);
+        }
+        Err(e) => panic!("a tree of {LIVE_SET_BODY} bytes was refused: {e}"),
+    }
+}
+
+/// What a document is allowed, the reply to a query is not: it does not grow with the tree.
+#[tokio::test]
+async fn the_reply_to_a_query_keeps_a_limit_of_its_own() {
+    const OVER: usize = 64 * 1024 * 1024 + 1;
+    let server = SyntheticServer::start(
+        "127.0.0.1:0",
+        vec![
+            ("/?HOST_INFO", Reply::json(vec![b' '; OVER])),
+            ("/a?VALUE", Reply::json(vec![b' '; OVER])),
+        ],
+    )
+    .await
+    .unwrap();
+    let c = client(&server);
+    let too_large = |e: Option<ClientError>| matches!(e, Some(ClientError::BodyTooLarge { limit, .. }) if limit == OVER - 1);
+    assert!(too_large(c.fetch_host_info().await.err()));
+    assert!(too_large(c.fetch_attribute("/a", "VALUE").await.err()));
+}
+
 #[tokio::test]
 async fn five_thousand_node_document_over_http() {
     let server = SyntheticServer::start(
