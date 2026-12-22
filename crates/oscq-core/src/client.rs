@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::Value;
+use tokio::time::timeout;
 use url::Url;
 
 use crate::document::{Diagnostic, DocumentError, ParseReport, parse_document, parse_json};
@@ -17,8 +18,12 @@ pub const DEFAULT_MAX_BODY: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub connect_timeout: Duration,
-    /// Whole request, body included.
-    pub request_timeout: Duration,
+    /// How long a server may stay silent: before it starts to answer a query, and between two
+    /// pieces of any body. Never the whole of a body, which takes the time its size takes.
+    pub silence_timeout: Duration,
+    /// How long a server may take to start answering with a document, a node and everything
+    /// below it: some build the whole of it before they send its first byte.
+    pub document_timeout: Duration,
     pub max_body: usize,
     /// Names resolved to these addresses, tried in this order, instead of by the system resolver.
     /// Empty in use; a test sets it to stand for a resolver that answers IPv6 first.
@@ -29,7 +34,8 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(3),
-            request_timeout: Duration::from_secs(10),
+            silence_timeout: Duration::from_secs(10),
+            document_timeout: Duration::from_secs(60),
             max_body: DEFAULT_MAX_BODY,
             resolve: Vec::new(),
         }
@@ -172,8 +178,7 @@ impl OscQueryClient {
         // OSCQuery servers are on the LAN: a system proxy would only misroute requests.
         let mut builder = reqwest::Client::builder()
             .no_proxy()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
+            .connect_timeout(config.connect_timeout);
         for (name, addrs) in &config.resolve {
             builder = builder.resolve_to_addrs(name, addrs);
         }
@@ -223,7 +228,9 @@ impl OscQueryClient {
     /// GET on a path: the node and all its descendants.
     pub async fn fetch_tree(&self, path: &str) -> Result<Document, ClientError> {
         let url = self.url_for(path, None)?;
-        let (status, body) = self.get(&url).await?;
+        let (status, body) = self
+            .get_within(&url, self.config.max_body, self.config.document_timeout)
+            .await?;
         if status == StatusCode::NO_CONTENT {
             return Err(ClientError::NoDocument {
                 url: url.to_string(),
@@ -285,7 +292,9 @@ impl OscQueryClient {
     pub async fn fetch_peers(&self) -> Result<(Peers, Vec<Diagnostic>), ClientError> {
         let url = self.url_for("/", Some(crate::peers::EXT_PEERS))?;
         let limit = self.config.max_body.min(MAX_PEERS_BODY);
-        let (status, body) = self.get_within(&url, limit).await?;
+        let (status, body) = self
+            .get_within(&url, limit, self.config.silence_timeout)
+            .await?;
         if status == StatusCode::NO_CONTENT || body.iter().all(u8::is_ascii_whitespace) {
             return Err(ClientError::NoDocument {
                 url: url.to_string(),
@@ -299,16 +308,20 @@ impl OscQueryClient {
 
     /// GET with status and size checks. Returns the status, 200 or 204, and the body.
     async fn get(&self, url: &Url) -> Result<(StatusCode, Vec<u8>), ClientError> {
-        self.get_within(url, self.config.max_body).await
+        self.get_within(url, self.config.max_body, self.config.silence_timeout)
+            .await
     }
 
-    /// GET refusing a body above `limit` bytes, announced or received.
+    /// GET refusing a body above `limit` bytes, announced or received. The server has
+    /// `answer_within` to start answering, then `silence_timeout` for each piece of the body.
     async fn get_within(
         &self,
         url: &Url,
         limit: usize,
+        answer_within: Duration,
     ) -> Result<(StatusCode, Vec<u8>), ClientError> {
         let u = url.to_string();
+        let silent = |_| ClientError::Timeout { url: u.clone() };
         let classify = |e: reqwest::Error| {
             // The URL is said once, by this error.
             let e = e.without_url();
@@ -326,7 +339,10 @@ impl OscQueryClient {
                 }
             }
         };
-        let mut resp = self.http.get(url.clone()).send().await.map_err(classify)?;
+        let mut resp = timeout(answer_within, self.http.get(url.clone()).send())
+            .await
+            .map_err(silent)?
+            .map_err(classify)?;
         let status = resp.status();
         if status != StatusCode::OK && status != StatusCode::NO_CONTENT {
             return Err(ClientError::Status {
@@ -342,7 +358,11 @@ impl OscQueryClient {
             return Err(too_large());
         }
         let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(classify)? {
+        while let Some(chunk) = timeout(self.config.silence_timeout, resp.chunk())
+            .await
+            .map_err(silent)?
+            .map_err(classify)?
+        {
             if body.len() + chunk.len() > limit {
                 return Err(too_large());
             }

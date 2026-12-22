@@ -24,7 +24,8 @@ fn client(server: &SyntheticServer) -> OscQueryClient {
 fn quick(server: &SyntheticServer) -> OscQueryClient {
     let config = ClientConfig {
         connect_timeout: Duration::from_millis(500),
-        request_timeout: Duration::from_millis(500),
+        silence_timeout: Duration::from_millis(500),
+        document_timeout: Duration::from_secs(2),
         max_body: 1024,
         ..ClientConfig::default()
     };
@@ -308,6 +309,67 @@ async fn timeout() {
         quick(&server).fetch_tree("/").await,
         Err(ClientError::Timeout { .. })
     ));
+}
+
+/// A large tree is read for as long as its body keeps coming: 8 pieces 150 ms apart take 1.05 s,
+/// twice the 500 ms of silence allowed here, and no silence of it lasts that long.
+#[tokio::test]
+async fn a_body_that_keeps_coming_is_read_past_the_timeout() {
+    let body = br#"{"FULL_PATH":"/","CONTENTS":{"a":{"FULL_PATH":"/a","TYPE":"i"}}}"#;
+    let server = SyntheticServer::start(
+        "127.0.0.1:0",
+        vec![(
+            "/",
+            Reply::Paced(8, Duration::from_millis(150), body.to_vec()),
+        )],
+    )
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    let doc = quick(&server).fetch_tree("/").await.unwrap();
+    assert_eq!(doc.raw.as_bytes(), body, "whole");
+    assert!(
+        start.elapsed() > Duration::from_millis(1000),
+        "the body did take longer than the timeout"
+    );
+}
+
+/// LiveOSCQuery builds the whole document before it sends its first byte: that silence is the
+/// server at work, and a document is waited for longer than a piece of one.
+#[tokio::test]
+async fn a_document_the_server_takes_long_to_build_is_waited_for() {
+    let body = br#"{"FULL_PATH":"/","CONTENTS":{}}"#;
+    let server = SyntheticServer::start(
+        "127.0.0.1:0",
+        vec![(
+            "/",
+            Reply::After(Duration::from_millis(900), Box::new(Reply::json(*body))),
+        )],
+    )
+    .await
+    .unwrap();
+    assert!(quick(&server).fetch_tree("/").await.is_ok());
+}
+
+/// The other side of the two tests above: a body that stops coming is given up on.
+#[tokio::test]
+async fn a_body_that_stops_coming_is_given_up_on() {
+    let body = br#"{"FULL_PATH":"/","CONTENTS":{}}"#;
+    let server = SyntheticServer::start(
+        "127.0.0.1:0",
+        vec![("/", Reply::Paced(2, Duration::from_secs(60), body.to_vec()))],
+    )
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        quick(&server).fetch_tree("/").await,
+        Err(ClientError::Timeout { .. })
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "on the silence between two pieces, not on the longer wait for an answer"
+    );
 }
 
 #[tokio::test]

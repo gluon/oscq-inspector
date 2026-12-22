@@ -42,6 +42,9 @@ pub enum Reply {
     Hang,
     /// The reply, after a delay: a read that stays in flight that long.
     After(Duration, Box<Reply>),
+    /// The body in this many pieces, with this pause before each one after the first: a server
+    /// that never falls silent for long, and takes long over the whole.
+    Paced(usize, Duration, Vec<u8>),
 }
 
 impl Reply {
@@ -424,6 +427,21 @@ async fn answer(
             return Ok(());
         }
         Reply::After(..) => unreachable!("unwrapped above"),
+        Reply::Paced(pieces, pause, body) => {
+            let head = format!(
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            for (i, piece) in body.chunks(body.len().div_ceil(pieces).max(1)).enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(pause).await;
+                }
+                stream.write_all(piece).await?;
+                stream.flush().await?;
+            }
+            return stream.shutdown().await;
+        }
         Reply::NoContent => b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec(),
         Reply::Body(status, body) => {
             let mut r = format!(
