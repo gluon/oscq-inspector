@@ -268,6 +268,9 @@ Case: LiveOSCQuery 0.1.0, 2026-12-21, a track moved from 1 to 2: `/tracks/1` to 
 A server may be silent for as long as it takes to build a document. LiveOSCQuery serializes a whole container before it sends the status line, so a limit on silence alone, however fair to a body that is coming, gives up on it just as a limit on the whole request does. The wait for the first byte of a document is counted apart.
 Case: LiveOSCQuery 0.1.0, 2026-12-21, 268.8 MB in 12.5 to 18.5 s, no tree in the window at 10 s; `_container` of its `app/server.py` returns the joined body, and the headers go with it.
 
+A request per value is a connection per value, and a connection is an open file. An application opened from the Finder is allowed 256 of them (`launchctl limit maxfiles`) where a shell may allow a million (`ulimit -n`): what fails on the user's machine passes in every test and in every launch from a terminal.
+Case: a recall of 4 814 values to LiveOSCQuery, 2026-12-23, `Too many open files (os error 24)`. `a_large_recall_is_read_back_within_256_open_files` runs its client in a process held to 256.
+
 ## Config
 
 Two saves of the config in one frame lose the race and one of them is dropped. `write_atomic`

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use rosc::OscType;
+use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
@@ -299,6 +300,26 @@ struct Conn {
     reads: Vec<Read>,
     /// The number of the last read started on this connection.
     last_read: u64,
+    /// The readings of single values under way, [`VALUE_READS`] at most.
+    value_slots: Arc<Semaphore>,
+    /// The paths whose value waits for a slot, each once.
+    values_waiting: HashSet<String>,
+    /// How many readings of a value found the server unreachable. One that has waited through
+    /// such a failure is given up.
+    values_unreached: u64,
+}
+
+/// Single values read at once from one server. Each reading is a connection, and so an open
+/// file: macOS allows 256 to an application opened from the Finder, and a preset recall reads
+/// back thousands of values.
+const VALUE_READS: usize = 8;
+
+/// The place of a value's reading in the queue of its connection.
+struct ValueTurn {
+    client: OscQueryClient,
+    generation: u64,
+    slots: Arc<Semaphore>,
+    unreached: u64,
 }
 
 /// A subtree read in flight on a connection.
@@ -658,6 +679,36 @@ impl Shared {
         Some(Ok(r.path.clone()))
     }
 
+    /// Queues the reading of the value at `path`. `None` with no connection, or while one of the
+    /// same path still waits: made after this request, it answers it too.
+    fn queue_value(&self, id: ServerId, path: &str) -> Option<ValueTurn> {
+        let mut conns = self.conns.lock().ok()?;
+        let c = conns.get_mut(&id)?;
+        c.values_waiting.insert(path.to_owned()).then(|| ValueTurn {
+            client: c.client.clone(),
+            generation: c.generation,
+            slots: Arc::clone(&c.value_slots),
+            unreached: c.values_unreached,
+        })
+    }
+
+    /// The reading of `path` has its slot: whether it is still to be made. Not if the connection
+    /// was closed or replaced, or if the server was found unreachable while it waited: thousands
+    /// of values would each wait out a timeout of their own.
+    fn start_value(&self, id: ServerId, path: &str, turn: &ValueTurn) -> bool {
+        let Ok(mut conns) = self.conns.lock() else {
+            return false;
+        };
+        let Some(c) = conns
+            .get_mut(&id)
+            .filter(|c| c.generation == turn.generation)
+        else {
+            return false;
+        };
+        c.values_waiting.remove(path);
+        c.values_unreached == turn.unreached
+    }
+
     /// Marks the reads in flight that a structure command touches, at, above or below their
     /// path: their answers may predate or follow it. A read of a path that a rename moves, or
     /// of a path below it, follows the rename. A removal at or above a read's path leaves it
@@ -810,6 +861,9 @@ async fn run(rx: flume::Receiver<Command>, shared: Shared) {
                             ws_local: None,
                             reads: Vec::new(),
                             last_read: 0,
+                            value_slots: Arc::new(Semaphore::new(VALUE_READS)),
+                            values_waiting: HashSet::new(),
+                            values_unreached: 0,
                         },
                     );
                 }
@@ -1007,12 +1061,20 @@ fn report_read(shared: &Shared, id: ServerId, path: String, result: Result<Docum
     }
 }
 
+/// Reads the value at `path`, in its turn: see [`VALUE_READS`].
 async fn refresh_value(shared: Shared, id: ServerId, path: String) {
-    let Some((client, generation)) = shared.client(id, None) else {
+    let Some(turn) = shared.queue_value(id, &path) else {
         return;
     };
-    match client.fetch_attribute(&path, "VALUE").await {
-        Ok(value) if shared.client(id, Some(generation)).is_some() => {
+    // Held until the answer is reported, a failure included.
+    let Ok(_slot) = turn.slots.acquire().await else {
+        return;
+    };
+    if !shared.start_value(id, &path, &turn) {
+        return;
+    }
+    match turn.client.fetch_attribute(&path, "VALUE").await {
+        Ok(value) if shared.client(id, Some(turn.generation)).is_some() => {
             shared.emit(Event::ValueChanged {
                 server_id: id,
                 path: path.clone(),
@@ -1021,7 +1083,16 @@ async fn refresh_value(shared: Shared, id: ServerId, path: String) {
             shared.succeeded(id, Operation::ReadValue, Some(path));
         }
         Ok(_) => {}
-        Err(e) => shared.error(id, Operation::ReadValue, Some(path), e.to_string()),
+        Err(e) => {
+            if e.is_unreachable()
+                && let Ok(mut conns) = shared.conns.lock()
+                && let Some(c) = conns.get_mut(&id)
+                && c.generation == turn.generation
+            {
+                c.values_unreached += 1;
+            }
+            shared.error(id, Operation::ReadValue, Some(path), e.to_string());
+        }
     }
 }
 

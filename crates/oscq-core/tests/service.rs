@@ -7,7 +7,9 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::{OscReceiver, Reply, SyntheticServer, harness, read_fixture};
+use common::{
+    EVERY_TARGET, Harness, OscReceiver, Reply, SyntheticServer, harness, large_routes, read_fixture,
+};
 use oscq_core::{
     AttributeReply, BlockMessage, Command, Direction, Event, OscPath, PortSource, ServerId,
     TransportState, TypeSignature,
@@ -544,5 +546,162 @@ async fn a_block_sends_each_message_and_logs_one_entry() {
             Event::Error { error, .. } if error.path.as_deref() == Some("/b")
         )),
         "the message not sent is reported: {seen:?}"
+    );
+}
+
+/// The server of [`large_routes`], each value answered after `delay`, or never without one.
+async fn slow_values(n: usize, osc_port: u16, delay: Option<Duration>) -> SyntheticServer {
+    let mut routes = large_routes(n, osc_port);
+    for (target, reply) in &mut routes {
+        if target.ends_with("?VALUE") {
+            *reply = match delay {
+                Some(d) => Reply::After(d, Box::new(reply.clone())),
+                None => Reply::Hang,
+            };
+        }
+    }
+    SyntheticServer::start("127.0.0.1:0", common::borrowed(&routes))
+        .await
+        .unwrap()
+}
+
+/// Connects to the server of [`large_routes`] at `base`.
+async fn connect_to(h: &Harness, base: url::Url) -> ServerId {
+    let id = ServerId::next();
+    h.commands
+        .send(Command::Connect {
+            server_id: id,
+            http_base: base,
+        })
+        .unwrap();
+    h.until(|e| {
+        matches!(
+            e,
+            Event::TransportState {
+                state: TransportState::HttpOnly,
+                ..
+            }
+        )
+    })
+    .await;
+    id
+}
+
+/// Sends the first `n` values of [`large_routes`] as a preset recall does, each to be read back.
+fn recall(h: &Harness, id: ServerId, n: usize) {
+    let messages = (0..n)
+        .map(|i| BlockMessage {
+            path: OscPath::parse(&format!("/g{}/p{i}", i / 100)).unwrap(),
+            signature: TypeSignature::parse("f").unwrap(),
+            args: vec![OscType::Double(0.5)],
+            refresh_after: true,
+        })
+        .collect();
+    h.commands
+        .send(Command::SendBlock {
+            server_id: id,
+            label: "preset 01".into(),
+            messages,
+        })
+        .unwrap();
+}
+
+/// A recall of 4 814 values, as met in Live on 2026-12-23, in a process allowed 256 open files,
+/// what macOS gives an application opened from the Finder: every value is read back, and none
+/// fails for want of a file. The client runs in a process of its own, this test run again under
+/// that limit; the server stays in this one, whose files are not counted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_recall_is_read_back_within_256_open_files() {
+    const VALUES: usize = 4814;
+    const CHILD: &str = "OSCQ_CORE_FEW_FILES";
+    if let Ok(base) = std::env::var(CHILD) {
+        let h = harness();
+        let id = connect_to(&h, base.parse().unwrap()).await;
+        recall(&h, id, VALUES);
+        let mut read = 0;
+        h.until(|e| match e {
+            Event::Error { error, .. } => {
+                panic!(
+                    "{read} values read, then {:?}: {}",
+                    error.path, error.message
+                )
+            }
+            Event::ValueChanged { .. } => {
+                read += 1;
+                read == VALUES
+            }
+            _ => false,
+        })
+        .await;
+        return;
+    }
+    let osc = OscReceiver::bind("127.0.0.1:0").await.unwrap();
+    let server = slow_values(VALUES, osc.port(), Some(Duration::from_millis(5))).await;
+    let child = std::process::Command::new("sh")
+        .args(["-c", r#"ulimit -n 256 && exec "$0" "$@""#])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_large_recall_is_read_back_within_256_open_files",
+            "--nocapture",
+        ])
+        .env(CHILD, server.base_url().as_str())
+        .output();
+    let out = child.unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The values of a recall are read a few at a time, and one asked for again while its reading
+/// still waits is read once: that reading, made later, answers both.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_are_read_a_few_at_a_time_and_once_while_they_wait() {
+    const VALUES: usize = 200;
+    let osc = OscReceiver::bind("127.0.0.1:0").await.unwrap();
+    let server = slow_values(VALUES, osc.port(), Some(Duration::from_millis(20))).await;
+    let h = harness();
+    let id = connect_to(&h, server.base_url()).await;
+    recall(&h, id, VALUES);
+    recall(&h, id, VALUES);
+    let mut read = std::collections::HashSet::new();
+    h.until(|e| {
+        if let Event::ValueChanged { path, .. } = e {
+            read.insert(path.clone());
+        }
+        read.len() == VALUES
+    })
+    .await;
+    h.quiet(Duration::from_millis(300)).await;
+    let most = server.ws.most_in_flight(EVERY_TARGET);
+    assert!((2..=8).contains(&most), "{most} requests at once");
+    let asked = server.ws.requests().len();
+    // The few being read when the second recall comes are read again, being older than it.
+    assert!(asked <= VALUES + 16 + 3, "{asked} requests");
+}
+
+/// A server that stops answering is not asked, one timeout after the other, for every value
+/// still waiting: the first failures end the wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_still_waiting_are_given_up_when_the_server_stops_answering() {
+    let osc = OscReceiver::bind("127.0.0.1:0").await.unwrap();
+    let server = slow_values(200, osc.port(), None).await;
+    let h = common::harness_reading(oscq_core::ClientConfig {
+        silence_timeout: Duration::from_millis(500),
+        ..oscq_core::ClientConfig::default()
+    });
+    let id = connect_to(&h, server.base_url()).await;
+    recall(&h, id, 200);
+    h.until(|e| matches!(e, Event::Error { .. })).await;
+    h.quiet(Duration::from_millis(1500)).await;
+    let requests = server.ws.requests();
+    let asked = requests.iter().filter(|r| r.ends_with("?VALUE")).count();
+    assert!(
+        asked <= 8,
+        "{asked} values asked of a server that is silent"
     );
 }

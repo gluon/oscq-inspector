@@ -47,6 +47,9 @@ pub enum Reply {
     Paced(usize, Duration, Vec<u8>),
 }
 
+/// The target [`WsControl::most_in_flight`] takes for the requests of every target together.
+pub const EVERY_TARGET: &str = "*";
+
 impl Reply {
     pub fn json(body: impl Into<Vec<u8>>) -> Self {
         Reply::Body(200, body.into())
@@ -387,7 +390,9 @@ async fn serve(
         .to_owned();
     ws.requests.lock().unwrap().push(target.clone());
     ws.flight(&target, true);
+    ws.flight(EVERY_TARGET, true);
     let answered = answer(&mut stream, &target, routes, ws).await;
+    ws.flight(EVERY_TARGET, false);
     ws.flight(&target, false);
     answered
 }
@@ -723,6 +728,19 @@ pub fn harness_named(client_name: Option<&str>) -> Harness {
     Harness {
         commands,
         events: rx,
+        notified,
+    }
+}
+
+/// The network service reading servers over HTTP as `http` says.
+pub fn harness_reading(http: oscq_core::ClientConfig) -> Harness {
+    let (tx, events) = flume::unbounded();
+    let notified = Arc::new(AtomicUsize::new(0));
+    let runtime = tokio::runtime::Handle::current();
+    let commands = service::spawn_configured(&runtime, tx, Arc::new(|| {}), "test", http);
+    Harness {
+        commands,
+        events,
         notified,
     }
 }
