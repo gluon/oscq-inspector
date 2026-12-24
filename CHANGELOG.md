@@ -4,6 +4,8 @@ Every published version of OSCQuery Inspector, formerly void-oscq and published 
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-24
+
 ### Added
 
 - **`max_tree_bytes`** in the settings file, the largest tree read from a server, in bytes: 1073741824 by default, 1 GiB, which 0 also means. Read at launch.
@@ -234,7 +236,8 @@ The first version whose files are on the Releases page.
 
 - First release: discovery over Bonjour and manual entries, the address space as a tree, values read and sent with widgets fitting their types, values live over the WebSocket where the server pushes them, the JSON and Traffic tabs. Unsigned artifacts for macOS (universal), Windows and Linux.
 
-[Unreleased]: https://github.com/gluon/oscq-inspector/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/gluon/oscq-inspector/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/gluon/oscq-inspector/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/gluon/oscq-inspector/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/gluon/oscq-inspector/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/gluon/oscq-inspector/compare/v0.5.1...v0.6.0

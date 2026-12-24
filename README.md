@@ -20,11 +20,11 @@ The window of 0.5.1. The map was taken against the PRISM demo device, found over
 ## Features
 
 - **Discovery**: servers advertised over Bonjour appear on their own; any other is added by hand with its `host:port`, the last 64 kept. A server no longer advertised is marked stale and removed in one click, one at a time or all at once.
-- **The address space as a tree**, fast with thousands of nodes, with a fuzzy filter and a prefix to root it anywhere.
+- **The address space as a tree**, fast with thousands of nodes, with a fuzzy filter and a prefix to root it anywhere. A tree is read up to 1 GiB, a limit `max_tree_bytes` sets in the settings file.
 - **Live values, and where they come from**: pushed by the server over its WebSocket or read on refresh; a value sent and not yet confirmed is marked as sent.
 - **A widget fitting each type**: sliders, toggles, buttons, menus, text fields, colour pickers; the OSC goes to the port the server declares, coerced to the types it declares.
 - **Pinned nodes**, per server, kept across restarts.
-- **Presets**: sixteen slots with the gestures of Max's `preset` object, recalled on the same server or on another.
+- **Presets**: sixteen slots with the gestures of Max's `preset` object, recalled on the same server or on another. The values recalled are read back from the server, eight at a time.
 - **JSON and Traffic tabs**: each node's document as the server sent it, and every OSC message out and in, filtered.
 - **The File menu and projects**: the manual servers, OSC ports, pins, presets and map in one `.oscqi` file, saved and opened with Cmd or Ctrl S and O; the server list, a server's document, its traffic and the presets exported on their own, the server list and the presets imported. Every file through the system's own dialog; in the menu bar on macOS.
 - **The map**: who is connected to whom, drawn from what each server publishes of its own connections, nothing guessed.
@@ -57,7 +57,7 @@ Vidvox OSCQuery Helper, Max 9, prism-oscquery and its demo device, and the synth
 
 ## Status
 
-Latest version: **0.7.1**, 2026-12-11: a server that renames thousands of nodes at once, a track inserted at the head of a large REAPER project, is followed without being read again, and a server gone away is read as gone on Windows too. Formerly void-oscq, published under that name up to 0.2.3. The status of every version and the backlog are in [DEVELOPMENT.md](DEVELOPMENT.md#status-and-backlog).
+Latest version: **0.7.2**, 2026-12-24: a tree is read up to 1 GiB, and for as long as the server keeps sending it; a pin follows a track moved among the others; the JSON tab no longer holds the window on a large document; and a preset recall of thousands of values no longer runs out of open files. Formerly void-oscq, published under that name up to 0.2.3. The status of every version and the backlog are in [DEVELOPMENT.md](DEVELOPMENT.md#status-and-backlog).
 
 ## License
 
