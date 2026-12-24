@@ -389,12 +389,31 @@ async fn serve(
         .unwrap_or("")
         .to_owned();
     ws.requests.lock().unwrap().push(target.clone());
-    ws.flight(&target, true);
-    ws.flight(EVERY_TARGET, true);
-    let answered = answer(&mut stream, &target, routes, ws).await;
-    ws.flight(EVERY_TARGET, false);
-    ws.flight(&target, false);
-    answered
+    let flight = Flight::start(ws, &target);
+    answer(&mut stream, &target, routes, ws, flight).await
+}
+
+/// A request being answered. It ends just before the last bytes of its answer are written, not
+/// after: a client that has them may send its next request before this task runs again, and the
+/// two would count as being answered at once.
+struct Flight<'a> {
+    ws: &'a WsControl,
+    target: &'a str,
+}
+
+impl<'a> Flight<'a> {
+    fn start(ws: &'a WsControl, target: &'a str) -> Self {
+        ws.flight(target, true);
+        ws.flight(EVERY_TARGET, true);
+        Self { ws, target }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.ws.flight(EVERY_TARGET, false);
+        self.ws.flight(self.target, false);
+    }
 }
 
 /// The answer to a plain GET of `target`.
@@ -403,6 +422,7 @@ async fn answer(
     target: &str,
     routes: &HashMap<String, Reply>,
     ws: &WsControl,
+    flight: Flight<'_>,
 ) -> std::io::Result<()> {
     // A value pushed over the WebSocket is the server's current value: `?VALUE` answers it.
     let pushed = target
@@ -438,9 +458,15 @@ async fn answer(
                 body.len()
             );
             stream.write_all(head.as_bytes()).await?;
+            let mut flight = Some(flight);
+            let mut left = body.len();
             for (i, piece) in body.chunks(body.len().div_ceil(pieces).max(1)).enumerate() {
                 if i > 0 {
                     tokio::time::sleep(pause).await;
+                }
+                left -= piece.len();
+                if left == 0 {
+                    drop(flight.take());
                 }
                 stream.write_all(piece).await?;
                 stream.flush().await?;
@@ -458,6 +484,7 @@ async fn answer(
             r
         }
     };
+    drop(flight);
     stream.write_all(&response).await?;
     stream.shutdown().await
 }
