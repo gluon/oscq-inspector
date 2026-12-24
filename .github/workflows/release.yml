@@ -4,7 +4,9 @@ name: Release
 # with a Developer ID and notarised, a Windows .exe in a zip, unsigned, a Linux binary with its
 # .desktop file and icon in a tarball, each with the license texts, and starts each one. Then it
 # creates a draft GitHub Release of the tag holding the three files, with the tag's CHANGELOG.md
-# section as notes; the draft is published by hand once docs/acceptance.md has passed. A push that
+# section as notes; the draft is published by hand once docs/acceptance.md has passed. When the tag
+# already has a Release or a draft, made by hand from files built elsewhere, it is left alone and no
+# other is created. A push that
 # changes the packaging or the icon runs the same jobs without a tag, without the signature and
 # without the Release, so they are tested before tagging; its macOS zip is named unsigned.
 # Path filters are not evaluated for tag pushes: every tag runs.
@@ -351,6 +353,13 @@ jobs:
         run: |
           ls -l dist
           v="${GITHUB_REF_NAME#v}"
+          # GitHub accepts a second Release of one tag when it is a draft. A listing that fails
+          # stops the step here, rather than passing for no Release.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .html_url")
+          if [ -n "$existing" ]; then
+            echo "$GITHUB_REF_NAME already has a Release, left as it is: $existing"
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "OSCQuery Inspector $v" --notes-file dist/notes.md \
             "dist/oscq-inspector-$v-macos-universal.zip" \
