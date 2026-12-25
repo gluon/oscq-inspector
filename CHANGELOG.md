@@ -7,6 +7,7 @@ Every published version of OSCQuery Inspector, formerly void-oscq and published 
 ### Fixed
 
 - **A server restarted on another OSC port is sent to on the new one.** `HOST_INFO` was read once, on connecting. A server that takes its OSC port from the system declares another one each time it starts: the window reconnected by itself, showed the old port as advertised, and every value sent went to a port nobody listened to. Refresh did not help, only connecting again did. `HOST_INFO` is now read again when a lost WebSocket is retried and once it is back, and by a refresh of the whole tree; the WebSocket is retried at the address the server gives now.
+- **A text field follows the value of its server.** It kept the first value it had shown, whatever the server said since, and Refresh did not help: a track renamed in Live went on showing its former name, which Enter would have sent back. A new value now shows as it arrives. A text being typed is left alone until the field loses the focus.
 
 ## [0.7.2] - 2026-12-24
 

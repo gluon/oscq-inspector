@@ -384,7 +384,7 @@ struct View {
     hits: FilterCache,
     hidden: HiddenCache,
     json: JsonCache,
-    text_buffers: std::collections::HashMap<String, String>,
+    text_buffers: std::collections::HashMap<String, TextBuffer>,
     /// Paths with a drag send not yet followed by its final send.
     drag_open: std::collections::HashSet<String>,
     /// Methods on the rows drawn this frame, the visible part of the listen set (PRD 7.4).
@@ -453,6 +453,35 @@ struct Owned {
     discovery: oscq_discovery::MdnsSdDiscovery,
 }
 
+/// The text of a field, kept between frames.
+#[derive(Default)]
+struct TextBuffer {
+    text: String,
+    /// The value the text was last taken from.
+    from: String,
+    /// The field typed into last. The same node has one in the tree and one in its pinned row.
+    typed_in: Option<egui::Id>,
+}
+
+impl TextBuffer {
+    /// Takes `value`, the node's as it is now, when it is not the one the text came from: the
+    /// field shows what the server says, as every other widget does. A text being typed is left
+    /// alone until the field loses the focus.
+    fn follow(&mut self, ctx: &egui::Context, value: String) {
+        if value == self.from {
+            return;
+        }
+        let typing = self.text != self.from
+            && self
+                .typed_in
+                .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+        if !typing {
+            self.text.clone_from(&value);
+            self.from = value;
+        }
+    }
+}
+
 /// What the window held of a node when a rename gave the node's name to another one.
 ///
 /// A server that swaps two nodes with no name in between, as LiveOSCQuery does for a track
@@ -465,7 +494,7 @@ struct Displaced {
     /// The pins at and below it. They stay in the config meanwhile, at the address they had.
     pins: Vec<String>,
     selected: Option<String>,
-    text_buffers: std::collections::HashMap<String, String>,
+    text_buffers: std::collections::HashMap<String, TextBuffer>,
     drag_open: std::collections::HashSet<String>,
 }
 
@@ -4773,11 +4802,15 @@ fn edit_widget(
                 Some(OscType::String(s)) => s.clone(),
                 _ => widget::value_str(node.value.as_ref(), 0).unwrap_or_default(),
             };
-            let buf = view.text_buffers.entry(path).or_insert(initial);
-            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(160.0));
+            let buf = view.text_buffers.entry(path).or_default();
+            buf.follow(ui.ctx(), initial);
+            let r = ui.add(egui::TextEdit::singleline(&mut buf.text).desired_width(160.0));
+            if r.has_focus() {
+                buf.typed_in = Some(r.id);
+            }
             focus_on(&r);
             (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                .then(|| (vec![OscType::String(buf.clone())], SendMode::Final))
+                .then(|| (vec![OscType::String(buf.text.clone())], SendMode::Final))
         }
         WidgetKind::Toggle => {
             let mut b = match pending.and_then(|p| p.first()) {
@@ -4853,7 +4886,7 @@ fn edit_widget(
             mode.map(|m| (values.into_iter().map(OscType::Double).collect(), m))
         }
         WidgetKind::Raw => {
-            let buf = view.text_buffers.entry(path).or_default();
+            let buf = &mut view.text_buffers.entry(path).or_default().text;
             let r = ui.add(
                 egui::TextEdit::singleline(buf)
                     .hint_text("arguments, space separated")
@@ -12635,6 +12668,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A text field shows the value the server gives, each new one, as the other widgets do. What
+    /// is being typed is left alone meanwhile, sent with Enter, and followed again afterwards.
+    /// Seen on LiveOSCQuery on 2026-12-25: a track inserted, Live renamed the next one
+    /// `4-Wavetable` and its pinned row went on showing `3-Wavetable`.
+    #[test]
+    fn a_text_field_follows_the_value_of_its_server() {
+        let mut h = harness();
+        let doc = r#"{"FULL_PATH":"/","CONTENTS":{
+            "name":{"FULL_PATH":"/name","TYPE":"s","ACCESS":3,"VALUE":["3-Wavetable"]}}}"#;
+        let id = controllable(&mut h, "127.0.0.1", 2345, "Live", doc);
+        let key = h.app.state.entry(id).unwrap().key();
+        h.app.config.pinned_paths.insert(key, vec!["/name".into()]);
+        let value = |h: &mut Harness, v: &str| {
+            h.events
+                .send(Event::ValueChanged {
+                    server_id: id,
+                    path: "/name".into(),
+                    value: AttributeReply::Value(serde_json::json!([v])),
+                })
+                .unwrap();
+            h.frame(Vec::new());
+        };
+        let fields = |h: &mut Harness, text: &str| -> Vec<egui::Rect> {
+            let out = h.frame(Vec::new());
+            drawn_text_rects(&out)
+                .into_iter()
+                .filter(|(t, _, _)| t == text)
+                .map(|(_, r, _)| r)
+                .collect()
+        };
+        h.frame(Vec::new());
+        assert_eq!(
+            fields(&mut h, "3-Wavetable").len(),
+            2,
+            "the tree's and the pin's"
+        );
+
+        value(&mut h, "4-Wavetable");
+        let at = fields(&mut h, "4-Wavetable");
+        assert_eq!(at.len(), 2, "both follow the server");
+
+        // Typed into, the text stands while the server changes the value under it.
+        click(&mut h, at[0], egui::PointerButton::Primary);
+        h.key(Key::End);
+        h.frame(vec![egui::Event::Text(" b".into())]);
+        assert_eq!(fields(&mut h, "4-Wavetable b").len(), 2, "typed");
+        value(&mut h, "5-Wavetable");
+        assert_eq!(
+            fields(&mut h, "4-Wavetable b").len(),
+            2,
+            "not taken from under it"
+        );
+        h.sent();
+        h.key(Key::Enter);
+        let sent: Vec<Vec<OscType>> = h
+            .sent()
+            .into_iter()
+            .filter_map(|c| match c {
+                Command::SendOsc { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [vec![OscType::String("4-Wavetable b".into())]]);
+
+        // What the server made of it is what shows.
+        value(&mut h, "6-Wavetable");
+        assert_eq!(fields(&mut h, "6-Wavetable").len(), 2, "followed again");
     }
 
     /// Every track pinned, each pin goes with its own track, and none is lost or doubled.
