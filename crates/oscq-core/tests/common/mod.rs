@@ -125,6 +125,8 @@ pub struct WsControl {
     sessions: AtomicUsize,
     /// The last value pushed for each path, which `?VALUE` answers.
     values: Mutex<HashMap<String, Vec<OscType>>>,
+    /// Replies set while the server runs, which win over its route table.
+    replaced: Mutex<HashMap<String, Reply>>,
     /// Targets of the plain GET requests received, in order.
     requests: Mutex<Vec<String>>,
     /// Per target, the requests being answered now, and the most there have been at once.
@@ -147,6 +149,7 @@ impl WsControl {
             listens: Mutex::new(HashSet::new()),
             sessions: AtomicUsize::new(0),
             values: Mutex::new(HashMap::new()),
+            replaced: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             in_flight: Mutex::new(HashMap::new()),
             peers: Mutex::new(PeersMode::Off),
@@ -154,6 +157,15 @@ impl WsControl {
             extra_clients: Mutex::new(Vec::new()),
             senders: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What `target` answers from now on: a server started again on the same port, seen from a
+    /// client, is one whose answers changed while its socket was down.
+    pub fn set_reply(&self, target: &str, reply: Reply) {
+        self.replaced
+            .lock()
+            .unwrap()
+            .insert(target.to_owned(), reply);
     }
 
     /// What `/?PEERS` does from now on.
@@ -439,6 +451,7 @@ async fn answer(
         _ => None,
     };
     let mut reply = pushed
+        .or_else(|| ws.replaced.lock().unwrap().get(target).cloned())
         .or_else(|| routes.get(target).cloned())
         .or_else(peers)
         .unwrap_or(Reply::Body(404, Vec::new()));

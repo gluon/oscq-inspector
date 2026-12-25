@@ -7,8 +7,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, Push, Reply, SyntheticServer, harness};
-use oscq_core::{AttributeReply, Command, Direction, Event, ServerId, TransportState};
+use common::{Harness, OscReceiver, Push, Reply, SyntheticServer, harness};
+use oscq_core::{
+    AttributeReply, Command, Direction, Event, OscPath, ServerId, TransportState, TypeSignature,
+};
 use rosc::{OscBundle, OscMessage, OscPacket, OscTime, OscType};
 use serde_json::json;
 
@@ -224,6 +226,120 @@ async fn drop_mid_session_reconnects_and_listens_again() {
         .ws
         .push(Push::Osc("/a/x".into(), vec![OscType::Float(0.3)]));
     h.until(|e| value_of(e, "/a/x").is_some()).await;
+}
+
+/// A server that takes its OSC port from the system declares another one each time it starts.
+/// Reconnected to, it is sent to on the port it declares now, and the port shown is that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_restarted_on_another_osc_port_is_sent_to_on_the_new_one() {
+    let host_info = |port: u16| format!(r#"{{"NAME":"syn","OSC_PORT":{port}}}"#);
+    let before = OscReceiver::bind("127.0.0.1:0").await.unwrap();
+    let after = OscReceiver::bind("127.0.0.1:0").await.unwrap();
+    let server = SyntheticServer::start_ws("127.0.0.1:0", routes(host_info(before.port())))
+        .await
+        .unwrap();
+    let h = harness();
+    let (id, _) = connect(&h, &server).await;
+
+    server
+        .ws
+        .set_reply("/?HOST_INFO", Reply::json(host_info(after.port())));
+    server.ws.push(Push::Drop);
+    let seen = h.until(|e| is_state(e, open)).await;
+    let declared: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::HostInfo { destination, .. } => Some(destination.as_ref().unwrap().port),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(declared, [after.port()], "reported before the socket opens");
+
+    h.commands
+        .send(Command::SendOsc {
+            server_id: id,
+            path: OscPath::parse("/a/x").unwrap(),
+            signature: TypeSignature::parse("f").unwrap(),
+            args: vec![OscType::Float(0.5)],
+            refresh_after: false,
+        })
+        .unwrap();
+    let OscPacket::Message(m) = after.recv().await else {
+        panic!("a message was sent");
+    };
+    assert_eq!(m.addr, "/a/x");
+
+    // The same declaration again is not news.
+    server.ws.push(Push::Drop);
+    let mut seen = h.until(|e| is_state(e, open)).await;
+    seen.extend(h.quiet(Duration::from_millis(300)).await);
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::HostInfo { .. })),
+        "{seen:?}"
+    );
+}
+
+/// Without a WebSocket nothing tells that the server restarted: Refresh, the tree read again from
+/// its root, asks for the `HOST_INFO` too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_from_the_root_reads_the_osc_port_again() {
+    let host_info = |port: u16| format!(r#"{{"NAME":"syn","OSC_PORT":{port}}}"#);
+    let server = SyntheticServer::start("127.0.0.1:0", routes(host_info(9001)))
+        .await
+        .unwrap();
+    let h = harness();
+    let id = ServerId::next();
+    h.commands
+        .send(Command::Connect {
+            server_id: id,
+            http_base: server.base_url(),
+        })
+        .unwrap();
+    h.until(|e| is_state(e, |s| *s == TransportState::HttpOnly))
+        .await;
+
+    server
+        .ws
+        .set_reply("/?HOST_INFO", Reply::json(host_info(9002)));
+    h.commands
+        .send(Command::RefreshTree {
+            server_id: id,
+            from_path: "/".into(),
+        })
+        .unwrap();
+    let seen = h.until(|e| matches!(e, Event::HostInfo { .. })).await;
+    let Some(Event::HostInfo { destination, .. }) = seen.last() else {
+        panic!("a HOST_INFO was read");
+    };
+    assert_eq!(destination.as_ref().unwrap().port, 9002);
+}
+
+/// The same for the WebSocket's own address: retried where the server says it is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_restarted_on_another_ws_port_is_reconnected_to_on_the_new_one() {
+    let host_info = |port: u16| format!(r#"{{"NAME":"syn","WS_IP":"127.0.0.1","WS_PORT":{port}}}"#);
+    let before = SyntheticServer::start_ws("127.0.0.1:0", Vec::new())
+        .await
+        .unwrap();
+    let after = SyntheticServer::start_ws("127.0.0.1:0", Vec::new())
+        .await
+        .unwrap();
+    let server = SyntheticServer::start("127.0.0.1:0", routes(host_info(before.addr.port())))
+        .await
+        .unwrap();
+    let h = harness();
+    let (id, _) = connect(&h, &server).await;
+    listen(&h, id, "/b");
+
+    server
+        .ws
+        .set_reply("/?HOST_INFO", Reply::json(host_info(after.addr.port())));
+    before.ws.set_accept(false);
+    before.ws.push(Push::Drop);
+    after
+        .ws
+        .wait("listen on the new port", |w| w.listens() == set(&["/b"]))
+        .await;
 }
 
 /// PRD 11: a WebSocket advertised but refusing connections. Retried with a growing delay, no

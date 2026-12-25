@@ -31,7 +31,7 @@ Setup: OSCQuery Helper running with its `SampleDocument`, its OSC target port se
 1. Open OSCQuery Inspector. If macOS asks whether it may find devices on the local network, click **Allow**.
    Expected: OSCQuery Helper listed on the left within two seconds, once, even if the Mac has several interfaces.
 2. Select it.
-   Expected: the tree loads, 22 nodes in the status bar, which shows "connected" and the OSC destination with the Helper's target port. Under **OSC destination** in the server pane, "port advertised" and no OSC port field (an advertised port is not editable, and wins over any port set earlier for this server). Hovering "connected" says "values on refresh only".
+   Expected: the tree loads, 21 nodes in the status bar (the root is not counted), which shows "connected, silent" and the OSC destination with the Helper's target port. Under **OSC destination** in the server pane, "port advertised" and no OSC port field (an advertised port is not editable, and wins over any port set earlier for this server). Hovering "connected" says "values on refresh only".
 3. Expand `/test`.
    Expected: every method has a widget, flags `w` at the right of its row: the Helper declares every node write only. `/test/my_true` and `/test/my_false` show a toggle. Names, widgets and type tags each stand in their own column, the widgets on one vertical line.
 4. Drag the slider of `/test/my_float` and release it.
@@ -67,9 +67,9 @@ Setup: Max 9 running `tests/fixtures/max/test.maxpat`, which serves OSCQuery on 
    Expected: the value shown does not change by itself, since Max sends no notification; F5 shows the new value.
 8. Quit OSCQuery Inspector and open it again.
    Expected: the server reconnects with "OSC localhost:30338 UDP" and "port set by the user"; sends reach Max. **Infer OSC port** goes back to 30339, "port inferred from the HTTP port"; set 30338 again before going on.
-9. Close the patch in Max, then click the server on the left to reconnect.
+9. Quit Max (closing the patch alone leaves it serving an empty tree), disconnect, then click the server on the left to reconnect.
    Expected: the status bar says the connection failed once, with the system's reason (for example "Connection refused"). The tree stays; its read write nodes still show `rw`, have no widget and say "cannot send", the reason on hover. Never "read only".
-10. Open the patch again and click the server.
+10. Open Max and the patch again and click the server.
    Expected: connected, the widgets back, no error left in the status bar.
 11. **File ▸ Save Project…** (Cmd S), save. Remove the Max entry with its **x**, then **File ▸ Open Project…** (Cmd O) on the file saved, and select the entry.
    Expected: on macOS the File menu is in the menu bar and the dialogs are the system's own sheets. The Max entry is back, with "OSC localhost:30338 UDP" and "port set by the user"; the status bar says where the project replaced is kept, in `exports/`.
@@ -93,7 +93,7 @@ cargo run -p oscq-core --example synthetic_server --release -- --port 5678 --str
 4. Stop the server with Ctrl C.
    Expected: the status bar shows "connected, socket lost" and the retry delay, growing on each attempt, up to 15 s.
 5. Start the server again with the same command.
-   Expected: back to "live" within the retry delay; with `/g0` expanded, values move again, without touching the app.
+   Expected: back to "live" within the retry delay; with `/g0` expanded, values move again, without touching the app. The OSC destination in the status bar is the port the server printed this time, another one than before, and the slider of `/g0/p0` dragged is received there.
 6. With the pointer outside the window and nothing changing, watch the CPU of OSCQuery Inspector in Activity Monitor for ten seconds.
    Expected: about 0 %.
 
@@ -190,7 +190,7 @@ Setup: the synthetic server of section 3 running, Max 9 with its patch as in sec
    Then click the cross at the end of the row of `/g0/p2` in **Pinned**.
    Expected: `/g0/p2` leaves the panel; pin it again from the tree.
    Type `p1` in the filter.
-   Expected: each hit named first, `p1  /g0`, `p10  /g0`, `p100  /g1`, the containers after the name; the full path on hover.
+   Expected: the hits by their names alone, `p1`, `p10`, `p100`: no two nodes of this document share a name, so no container is written after it; the full path on hover.
    On a window of 1060 points or more (2120 pixels on a Retina screen), the toolbar holds on one line.
    Type `fader/` in the filter, on Max 9's tree.
    Expected: the hits by their names alone, no container path: they are all in one container.

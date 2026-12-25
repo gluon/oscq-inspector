@@ -44,7 +44,8 @@ pub enum Command {
         server_id: ServerId,
         port: Option<u16>,
     },
-    /// Fetch the subtree at a full path, its values included.
+    /// Fetch the subtree at a full path, its values included. From the root, the server as a
+    /// whole is asked again, its `HOST_INFO` too.
     RefreshTree {
         server_id: ServerId,
         from_path: String,
@@ -887,6 +888,14 @@ async fn run(rx: flume::Receiver<Command>, shared: Shared) {
                 server_id,
                 from_path,
             } => {
+                if from_path == "/"
+                    && let Some((_, generation)) = shared.client(server_id, None)
+                {
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        reread_host_info(&shared, server_id, generation).await;
+                    });
+                }
                 tokio::spawn(refresh_tree(shared.clone(), server_id, from_path));
             }
             Command::RefreshValue { server_id, path } => {
@@ -992,8 +1001,7 @@ async fn connect(shared: Shared, id: ServerId, generation: u64) {
                 state: TransportState::HttpOnly,
             });
             shared.succeeded(id, Operation::Connect, None);
-            let (host, port, advertised) = ws_address;
-            websocket(shared, id, generation, ws::ws_url(&host, port), advertised).await;
+            websocket(shared, id, generation, ws_address).await;
         }
         Err(e) => {
             // An attempt replaced by a newer one reports nothing: its failure is not the server's
@@ -1270,7 +1278,17 @@ enum SessionEnd {
 /// is silent: values stay on refresh only. Once a socket has opened, or when the address was
 /// advertised, every loss is retried with backoff and every listen is sent again. Each socket is
 /// reported open, then live only once the server has sent something on it.
-async fn websocket(shared: Shared, id: ServerId, generation: u64, url: String, advertised: bool) {
+///
+/// A socket lost may be a server that restarted, and what it declared before may hold no more:
+/// its `HOST_INFO` is read again before every retry, for the address to retry, and once a socket
+/// is open again (see [`reread_host_info`]).
+async fn websocket(
+    shared: Shared,
+    id: ServerId,
+    generation: u64,
+    (host, port, mut advertised): (String, u16, bool),
+) {
+    let mut url = ws::ws_url(&host, port);
     let (wake_tx, wake) = flume::unbounded();
     match shared.conns.lock() {
         Ok(mut conns) => match conns.get_mut(&id) {
@@ -1295,6 +1313,12 @@ async fn websocket(shared: Shared, id: ServerId, generation: u64, url: String, a
                 });
                 // Changes made while the socket was down were never pushed: reload once.
                 if opened_before {
+                    // Read before this socket opened, HOST_INFO may be missing, or be the one of
+                    // a server that was stopping: the one that accepted it says it now.
+                    let service = shared.clone();
+                    tokio::spawn(async move {
+                        reread_host_info(&service, id, generation).await;
+                    });
                     tokio::spawn(refresh_tree(shared.clone(), id, "/".to_owned()));
                 }
                 opened_before = true;
@@ -1330,7 +1354,48 @@ async fn websocket(shared: Shared, id: ServerId, generation: u64, url: String, a
                 Ok(Ok(())) => {}
             }
         }
+        if let Some((host, port, declared)) = reread_host_info(&shared, id, generation).await {
+            url = ws::ws_url(&host, port);
+            advertised = declared;
+        }
     }
+}
+
+/// Reads the `HOST_INFO` of a connection again and, when it says something else than before,
+/// derives the OSC destination from it and reports it. Gives the address of the WebSocket, or
+/// `None` when nothing was read: what the server declared before then stands.
+async fn reread_host_info(
+    shared: &Shared,
+    id: ServerId,
+    generation: u64,
+) -> Option<(String, u16, bool)> {
+    let (client, _) = shared.client(id, Some(generation))?;
+    let (info, diagnostics) = match client.fetch_host_info().await {
+        Ok(read) => read,
+        Err(e) => {
+            tracing::debug!(server = ?id, error = %e, "HOST_INFO not read again");
+            return None;
+        }
+    };
+    let address = info.websocket_address(client.http_host(), client.http_port());
+    let destination = shared.destination(id, &info, &client);
+    {
+        let mut conns = shared.conns.lock().ok()?;
+        let c = conns.get_mut(&id).filter(|c| c.generation == generation)?;
+        if c.host_info.as_ref() == Some(&info) {
+            return Some(address);
+        }
+        c.host_info = Some(info.clone());
+        c.host_info_diagnostics = diagnostics.clone();
+        c.destination = Some(destination.clone());
+    }
+    shared.emit(Event::HostInfo {
+        server_id: id,
+        info,
+        destination,
+        diagnostics,
+    });
+    Some(address)
 }
 
 type WsStream =
