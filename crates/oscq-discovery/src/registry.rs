@@ -63,15 +63,35 @@ pub fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The instance name from a full name, by removing the known service type suffix. Works with
-/// spaces and dots inside the instance name.
+/// The instance name from a full name, as its server wrote it: the known service type suffix is
+/// removed, then the escapes of the full name. The backend hands a full name over with a dot or a
+/// backslash of the instance name escaped, `L\.A\.R\.A Hub._oscjson._tcp.local.`, which is what
+/// lets the name be split back into labels and what its own calls take. Works with spaces and
+/// with dots inside the instance name, escaped or not.
 pub fn instance_name(fullname: &str, service_type: &str) -> String {
-    fullname
+    let escaped = fullname
         .strip_suffix(service_type)
         .and_then(|s| s.strip_suffix('.'))
         .filter(|s| !s.is_empty())
-        .unwrap_or(fullname)
-        .to_owned()
+        .unwrap_or(fullname);
+    unescape(escaped)
+}
+
+/// Removes the two escapes a full name carries, `\.` for a dot and `\\` for a backslash. A
+/// backslash before anything else is not an escape and is kept.
+fn unescape(escaped: &str) -> String {
+    let mut name = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next @ ('.' | '\\'))) => {
+                chars.next();
+                name.push(next);
+            }
+            _ => name.push(c),
+        }
+    }
+    name
 }
 
 impl Registry {
@@ -174,6 +194,26 @@ mod tests {
             "v1.2 rig"
         );
         assert_eq!(instance_name("odd", "_osc._udp.local."), "odd");
+    }
+
+    /// A name is shown as its server wrote it, not as the full name carries it: the backend
+    /// escapes a dot and a backslash of the instance name, and nothing else.
+    #[test]
+    fn instance_names_lose_the_escapes_of_the_full_name() {
+        let name = |fullname: &str| instance_name(fullname, "_oscjson._tcp.local.");
+        assert_eq!(name(r"L\.A\.R\.A Hub._oscjson._tcp.local."), "L.A.R.A Hub");
+        assert_eq!(name(r"v1\.2 rig._oscjson._tcp.local."), "v1.2 rig");
+        assert_eq!(
+            name(r"ends with a dot\.._oscjson._tcp.local."),
+            "ends with a dot."
+        );
+        assert_eq!(name(r"back\\slash._oscjson._tcp.local."), r"back\slash");
+        assert_eq!(name(r"ends\\._oscjson._tcp.local."), r"ends\");
+        // An escaped backslash, then an escaped dot: read in order, a backslash and a dot.
+        assert_eq!(name(r"a\\\.b._oscjson._tcp.local."), r"a\.b");
+        // Not an escape: kept as it is.
+        assert_eq!(name(r"a\b._oscjson._tcp.local."), r"a\b");
+        assert_eq!(name("Café 🌐._oscjson._tcp.local."), "Café 🌐");
     }
 
     #[test]

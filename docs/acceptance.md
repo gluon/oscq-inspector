@@ -319,6 +319,49 @@ be read as a live one. Cannot prove: what happens when the permission is denied 
 time, which no Mac here would hold a process in, and whether a dialog appears at all, which the
 system decides; see PITFALLS.md.
 
+## 6c. A server announced on loopback after a network change, macOS
+
+Why: a server of this Mac that listens on localhost only is announced on the loopback interface
+and nowhere else. Up to 0.7.2 the window stopped hearing that interface the first time the Wi-Fi
+interface lost its address, on a sleep or on a change of network: it went on saying "Searching
+since HH:MM, none found" about a server `dns-sd -B` listed, until it was quit and opened again.
+No test can take an address off a machine, so this is checked by hand.
+
+Setup: a Mac on Wi-Fi running macOS 15 or later, the version under test open with its access to
+the local network granted, as section 6b leaves it, and a terminal. In the commands below,
+`-i lo0` keeps the announcement on the loopback interface: checked on a wire, seven responses on
+`lo0` and none on the Wi-Fi interface. Without it the system's responder announces on every
+interface, and this section then checks nothing.
+
+1. `dns-sd -i lo0 -R before-change _oscjson._tcp local. 9998` in the terminal.
+   Expected: `before-change` appears in **Discovered** within a few seconds, with a `127.0.0.1`
+   address on hover.
+2. Stop the command with Ctrl-C.
+   Expected: the row goes stale, drawn dim. Leave it there.
+3. Turn Wi-Fi off from the menu bar, wait ten seconds, turn it on again, wait until
+   `ipconfig getifaddr en0` prints an address, then fifteen seconds more. Do not quit the
+   application.
+   Why the last wait: discovery reads the machine's interfaces every 5 s, and the defect was in
+   what it did on finding one of them without its address.
+4. `dns-sd -i lo0 -R after-change _oscjson._tcp local. 9999`.
+   Expected: `after-change` appears in **Discovered** within a few seconds, with no relaunch.
+   This is the step that failed: see below what was seen at it.
+5. Stop the command, then **Clear stale**.
+   Expected: both rows are gone.
+
+Seen to fail, on the human's Mac, macOS 15.7.7, 2026-12-28: two processes built on this
+repository's discovery, one with `mdns-sd` 0.21.5 as 0.7.2 has it and one with 0.22.1, both saw
+a server announced on loopback before Wi-Fi was turned off for 12 s. The server announced after
+it was seen by the second alone, the millisecond a listener on `lo0` saw its announcement pass,
+and never by the first. That run announced with python-zeroconf bound to `127.0.0.1`, not with
+`dns-sd`, and read what the two processes printed, not a window.
+
+Proves: that a server announced on loopback alone is found after the Wi-Fi interface lost its
+address and took one again, with no relaunch. Cannot prove: the same after a sleep, which is
+the same event to discovery, an address gone and another come, but is not what these steps do;
+and nothing about Windows or Linux, where this was not measured and where the library's authors
+do not report the fault. See PITFALLS.md, "macOS local network".
+
 ## 7. Publication
 
 Last, and only when every section run above gave what was expected.

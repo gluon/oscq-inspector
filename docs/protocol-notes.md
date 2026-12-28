@@ -9,7 +9,7 @@ Normative source for this project. Every item marked VERIFY in `PRD.md` is answe
 | SPEC | https://github.com/Vidvox/OSCQueryProposal, `README.md` | commit `e3d8e3b91020c617f47fd88de157a1fe053e0583` (2018-08-31), last commit on the default branch at the time of reading |
 | EXT | same repository, `extended_types.md` | same commit |
 | REF | https://github.com/Vidvox/VVOSCQueryProtocol, reference Objective C / C++ implementation by Vidvox | commit `cebb6f89f40ad4174042dbb1625aef98132c6bef` (2024-05-07) |
-| MDNS | `mdns-sd` crate 0.21.5, `src/service_daemon.rs` | as resolved in `Cargo.lock` |
+| MDNS | `mdns-sd` crate 0.22.1, `src/service_daemon.rs` | as resolved in `Cargo.lock` |
 
 Permalink prefixes used below:
 
@@ -25,7 +25,7 @@ Confirmed: `_oscjson._tcp`. With `mdns-sd` the string to pass is `_oscjson._tcp.
 
 - SPEC, section "Core Functionality", SPEC#L67: "advertise their presence (and look for other servers) on the local network using bonjour/zeroconf using the service type "_oscjson._tcp."."
 - REF browses and registers the same string: `VVOSCQueryProtocol/VVOSCQueryServerDetectorDomain.m#L24` (`searchForServicesOfType:@"_oscjson._tcp."`), `VVOSCQueryProtocol/VVOSCQueryServer.mm#L367` (`type:@"_oscjson._tcp."`).
-- MDNS: `browse()` rejects any type not ending in `._tcp.local.` or `._udp.local.` (`check_domain_suffix`, `service_daemon.rs` line 4735). So the `.local.` suffix in PRD 8.1 is required by the crate, not by the spec.
+- MDNS: `browse()` rejects any type not ending in `._tcp.local.` or `._udp.local.` (`check_domain_suffix`, `service_daemon.rs` line 5230). So the `.local.` suffix in PRD 8.1 is required by the crate, not by the spec.
 
 `_osc._udp`: not mentioned anywhere in SPEC, EXT or REF. Its status as a DNS-SD service type could not be checked here: the IANA service name registry is unreachable from this environment (proxy returned 403). To prove it: look up `osc` in https://www.iana.org/assignments/service-names-port-numbers/ and capture real advertisements on a LAN.
 

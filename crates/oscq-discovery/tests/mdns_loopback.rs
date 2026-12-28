@@ -140,6 +140,65 @@ fn finds_registered_services_once_each_and_marks_goodbye_stale() {
     let _ = publisher.shutdown();
 }
 
+/// A server whose name has dots in it is listed under the name it gave itself, and goes stale
+/// when it leaves. The backend hands its full name over with the dots escaped, since 0.22.0 of
+/// `mdns-sd`: shown as received, `Dotted v1.2 rig` read `Dotted v1\.2 rig`. The goodbye half
+/// holds that the name of a removal is written as the name of the resolution was, without which
+/// such a server would stay listed as live for ever.
+#[test]
+fn a_name_with_dots_is_shown_as_its_server_wrote_it() {
+    let tag = std::process::id();
+    let name = format!("Dotted v1.2 rig e2e {tag}");
+    let port = 42000 + (tag % 10000) as u16;
+    let publisher = ServiceDaemon::new().unwrap();
+    let info = ServiceInfo::new(
+        OSCQUERY_SERVICE,
+        &name,
+        &format!("oscq-dots-{tag}.local."),
+        "127.0.0.1",
+        port,
+        None::<std::collections::HashMap<String, String>>,
+    )
+    .unwrap();
+    let fullname = info.get_fullname().to_owned();
+    publisher.register(info).unwrap();
+
+    let mut discovery = MdnsSdDiscovery::default();
+    let rx = discovery.start().unwrap();
+    let ours = |e: &DiscoveryEvent| e.server().is_some_and(|s| s.port == port);
+    let seen = collect(&rx, Duration::from_secs(10), |seen| seen.iter().any(ours));
+    let found = seen
+        .iter()
+        .find(|e| ours(e))
+        .unwrap_or_else(|| panic!("the server is found: {seen:?}"))
+        .server()
+        .unwrap();
+    assert_eq!(found.name, name, "the name as the server wrote it");
+    assert!(
+        matches!(&found.origin, oscq_core::Origin::Mdns { instance, .. } if *instance == name),
+        "and the same in its origin: {found:?}"
+    );
+
+    publisher
+        .unregister(&fullname)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let after = collect(&rx, Duration::from_secs(10), |seen| {
+        seen.iter()
+            .any(|e| matches!(e, DiscoveryEvent::Stale(s) if s.port == port))
+    });
+    assert!(
+        after
+            .iter()
+            .any(|e| matches!(e, DiscoveryEvent::Stale(s) if s.name == name)),
+        "the goodbye of a name with dots marks its server stale: {after:?}"
+    );
+
+    discovery.stop();
+    let _ = publisher.shutdown();
+}
+
 /// The defect of 2026-11-18, on the human's Mac: on the first launch of a new build, macOS had
 /// not yet decided whether this application may reach the local network, every multicast send
 /// was refused with "No route to host", and `mdns-sd` said nothing about it. The window showed
