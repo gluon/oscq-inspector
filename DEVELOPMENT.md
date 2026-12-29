@@ -70,6 +70,12 @@ cargo run -p oscq-inspector --example icons -- OUT_DIR
 cargo run -p oscq-discovery --example oscq_discover
 ```
 
+`announce_loopback` announces one OSCQuery server at `127.0.0.1` and at no other address, as a server bound to localhost does, and withdraws it when Return is pressed. Section 6c of [docs/acceptance.md](docs/acceptance.md) is run with it:
+
+```
+cargo run -p oscq-discovery --example announce_loopback -- NAME PORT
+```
+
 `oscq_probe` prints the `HOST_INFO` summary and the full tree of a server, and can send one value, parsed against the node's `TYPE`:
 
 ```

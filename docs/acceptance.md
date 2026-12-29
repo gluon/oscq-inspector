@@ -328,35 +328,45 @@ since HH:MM, none found" about a server `dns-sd -B` listed, until it was quit an
 No test can take an address off a machine, so this is checked by hand.
 
 Setup: a Mac on Wi-Fi running macOS 15 or later, the version under test open with its access to
-the local network granted, as section 6b leaves it, and a terminal. In the commands below,
-`-i lo0` keeps the announcement on the loopback interface: checked on a wire, seven responses on
-`lo0` and none on the Wi-Fi interface. Without it the system's responder announces on every
-interface, and this section then checks nothing.
+the local network granted, as section 6b leaves it, and a terminal at the root of this
+repository. The commands below announce a server at `127.0.0.1` and at no other address, with an
+example of this repository: counted on a wire, three responses over IPv4 on `lo0`, none over
+IPv6 and nothing on the Wi-Fi interface.
 
-1. `dns-sd -i lo0 -R before-change _oscjson._tcp local. 9998` in the terminal.
+Do not announce with `dns-sd -R` here, with `-i lo0` or without. The system's responder
+announces over IPv4 and over IPv6, five responses and four counted on `lo0`, and a process built
+on `mdns-sd` 0.21.5 that had lost what this section is about still found a server registered
+that way, on 2026-12-29. Announced so, this section passes on 0.7.2 and checks nothing, which is
+how it was first written.
+
+1. `cargo run -p oscq-discovery --example announce_loopback -- before-change 9998` in the
+   terminal.
    Expected: `before-change` appears in **Discovered** within a few seconds, with a `127.0.0.1`
    address on hover.
-2. Stop the command with Ctrl-C.
+2. Press Return in that terminal: the server is withdrawn with a goodbye. Ctrl-C would say
+   none, and the row would stay live until its records expire.
    Expected: the row goes stale, drawn dim. Leave it there.
 3. Turn Wi-Fi off from the menu bar, wait ten seconds, turn it on again, wait until
    `ipconfig getifaddr en0` prints an address, then fifteen seconds more. Do not quit the
    application.
    Why the last wait: discovery reads the machine's interfaces every 5 s, and the defect was in
    what it did on finding one of them without its address.
-4. `dns-sd -i lo0 -R after-change _oscjson._tcp local. 9999`.
+4. `cargo run -p oscq-discovery --example announce_loopback -- after-change 9999`.
    Expected: `after-change` appears in **Discovered** within a few seconds, with no relaunch.
    This is the step that failed: see below what was seen at it.
-5. Stop the command, then **Clear stale**.
+5. Press Return in that terminal, then **Clear stale**.
    Expected: both rows are gone.
 
 Seen to fail, on the human's Mac, macOS 15.7.7, 2026-12-28: two processes built on this
 repository's discovery, one with `mdns-sd` 0.21.5 as 0.7.2 has it and one with 0.22.1, both saw
 a server announced on loopback before Wi-Fi was turned off for 12 s. The server announced after
 it was seen by the second alone, the millisecond a listener on `lo0` saw its announcement pass,
-and never by the first. That run announced with python-zeroconf bound to `127.0.0.1`, not with
-`dns-sd`, and read what the two processes printed, not a window.
+and never by the first. That run announced with python-zeroconf bound to `127.0.0.1`, which
+announces over IPv4 alone as the example does, five responses and none counted on `lo0`; it was
+not made with the example, and it read what the two processes printed, not a window. With the
+example as its announcer this section has not been seen to fail yet.
 
-Proves: that a server announced on loopback alone is found after the Wi-Fi interface lost its
+Proves: that a server announced at `127.0.0.1` alone is found after the Wi-Fi interface lost its
 address and took one again, with no relaunch. Cannot prove: the same after a sleep, which is
 the same event to discovery, an address gone and another come, but is not what these steps do;
 and nothing about Windows or Linux, where this was not measured and where the library's authors
