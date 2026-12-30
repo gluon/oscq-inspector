@@ -336,8 +336,8 @@ IPv6 and nothing on the Wi-Fi interface.
 Do not announce with `dns-sd -R` here, with `-i lo0` or without. The system's responder
 announces over IPv4 and over IPv6, five responses and four counted on `lo0`, and a process built
 on `mdns-sd` 0.21.5 that had lost what this section is about still found a server registered
-that way, on 2026-12-29. Announced so, this section passes on 0.7.2 and checks nothing, which is
-how it was first written.
+that way, on 2026-12-29 and again on 2026-12-30. Announced so, this section passes on 0.7.2 and
+checks nothing, which is how it was first written.
 
 1. `cargo run -p oscq-discovery --example announce_loopback -- before-change 9998` in the
    terminal.
@@ -363,8 +363,18 @@ a server announced on loopback before Wi-Fi was turned off for 12 s. The server 
 it was seen by the second alone, the millisecond a listener on `lo0` saw its announcement pass,
 and never by the first. That run announced with python-zeroconf bound to `127.0.0.1`, which
 announces over IPv4 alone as the example does, five responses and none counted on `lo0`; it was
-not made with the example, and it read what the two processes printed, not a window. With the
-example as its announcer this section has not been seen to fail yet.
+not made with the example, and it read what the two processes printed, not a window.
+
+Seen again with the example, same Mac, 2026-12-30, nothing touched by hand: the same two
+processes and the example `oscq_discover` built from this fix had all three seen the example's
+server, python-zeroconf's and one registered with `dns-sd -i lo0 -R` the evening before. The
+Wi-Fi address was found gone when the Mac woke from a sleep, 0.21.5 logging
+`leave multicast for` it and 0.22.1 `skip leaving multicast for` it at 09:10:44, and another
+network gave an address at 09:25:13. Announced then for 20 s each: the example's server and
+python-zeroconf's were never seen by 0.21.5, and were seen by 0.22.1 and by `oscq_discover`;
+the `dns-sd` one was seen by all three. What has still not been seen: these steps as written,
+Wi-Fi turned off by hand and the window of 0.7.2 read by a person, with the example as their
+announcer.
 
 Proves: that a server announced at `127.0.0.1` alone is found after the Wi-Fi interface lost its
 address and took one again, with no relaunch. Cannot prove: the same after a sleep, which is
