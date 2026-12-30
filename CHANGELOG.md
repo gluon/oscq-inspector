@@ -4,6 +4,8 @@ Every published version of OSCQuery Inspector, formerly void-oscq and published 
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-30
+
 ### Fixed
 
 - **A server restarted on another OSC port is sent to on the new one.** `HOST_INFO` was read once, on connecting. A server that takes its OSC port from the system declares another one each time it starts: the window reconnected by itself, showed the old port as advertised, and every value sent went to a port nobody listened to. Refresh did not help, only connecting again did. `HOST_INFO` is now read again when a lost WebSocket is retried and once it is back, and by a refresh of the whole tree; the WebSocket is retried at the address the server gives now.
@@ -242,7 +244,8 @@ The first version whose files are on the Releases page.
 
 - First release: discovery over Bonjour and manual entries, the address space as a tree, values read and sent with widgets fitting their types, values live over the WebSocket where the server pushes them, the JSON and Traffic tabs. Unsigned artifacts for macOS (universal), Windows and Linux.
 
-[Unreleased]: https://github.com/gluon/oscq-inspector/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/gluon/oscq-inspector/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/gluon/oscq-inspector/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/gluon/oscq-inspector/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/gluon/oscq-inspector/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/gluon/oscq-inspector/compare/v0.6.0...v0.7.0

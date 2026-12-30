@@ -57,7 +57,7 @@ Vidvox OSCQuery Helper, Max 9, prism-oscquery and its demo device, and the synth
 
 ## Status
 
-Latest version: **0.7.2**, 2026-12-24: a tree is read up to 1 GiB, and for as long as the server keeps sending it; a pin follows a track moved among the others; the JSON tab no longer holds the window on a large document; and a preset recall of thousands of values no longer runs out of open files. Formerly void-oscq, published under that name up to 0.2.3. The status of every version and the backlog are in [DEVELOPMENT.md](DEVELOPMENT.md#status-and-backlog).
+Latest version: **0.7.3**, 2026-12-30: a server restarted on another OSC port is sent to on the new one; a text field follows the value of its server; and on macOS a server of the same machine, announced at `127.0.0.1` alone, is found after the Wi-Fi interface lost its address, with no relaunch. Formerly void-oscq, published under that name up to 0.2.3. The status of every version and the backlog are in [DEVELOPMENT.md](DEVELOPMENT.md#status-and-backlog).
 
 ## License
 
