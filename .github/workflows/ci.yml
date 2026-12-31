@@ -19,7 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    # macOS runs on mini1, except for a pull request, which stays on a GitHub hosted Mac (docs/decisions.md, 2026-12-30).
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name != 'pull_request') && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
@@ -50,7 +51,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    # macOS runs on mini1, except for a pull request, which stays on a GitHub hosted Mac (docs/decisions.md, 2026-12-30).
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name != 'pull_request') && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
@@ -93,7 +95,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    # macOS runs on mini1, except for a pull request, which stays on a GitHub hosted Mac (docs/decisions.md, 2026-12-30).
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name != 'pull_request') && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v5
 

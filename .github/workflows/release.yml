@@ -39,7 +39,7 @@ env:
 jobs:
   macos:
     name: macOS universal .app
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     env:
       # PRD 5: macOS 12 at least, on both architectures.
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -110,7 +110,7 @@ jobs:
     name: macOS Developer ID signature and notarisation
     if: github.ref_type == 'tag'
     needs: macos
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     environment: apple-signing
     steps:
       - uses: actions/checkout@v5
@@ -142,6 +142,9 @@ jobs:
           security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
           rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_KEYCHAIN_PASSWORD" "$keychain" > /dev/null
+          # A self-hosted runner keeps its keychain search list from one job to the next: the list is saved
+          # here and put back by the last step.
+          security list-keychains -d user > "$RUNNER_TEMP/keychains.before"
           security list-keychains -d user -s "$keychain" login.keychain-db
           codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "dist/OSCQuery Inspector.app"
 
@@ -198,7 +201,12 @@ jobs:
 
       - name: Remove the temporary keychain
         if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          if [ -s "$RUNNER_TEMP/keychains.before" ]; then
+            xargs security list-keychains -d user -s < "$RUNNER_TEMP/keychains.before"
+          fi
+          rm -f "$RUNNER_TEMP/keychains.before"
 
   windows:
     name: Windows .exe
